@@ -524,8 +524,8 @@ class SkiaBuildScript:
         parser.add_argument("-archs", help="Target architectures (comma-separated)")
         parser.add_argument("-branch", help="Skia Git branch to checkout", default="main")
         parser.add_argument("-revision", help="Immutable Skia commit to build (40 hex characters)")
-        parser.add_argument("-variant", choices=["cpu", "gpu"], default="gpu",
-                           help="Build variant: cpu (no GPU) or gpu (with Graphite/Dawn)")
+        parser.add_argument("-variant", choices=["cpu", "gpu", "gpu-simd"], default="gpu",
+                           help="Build variant: cpu, gpu, or gpu-simd (WebAssembly SIMD128)")
         parser.add_argument("-target", choices=["device", "simulator", "all"], default="all",
                            help="Build target for iOS/visionOS: device, simulator, or all")
         parser.add_argument("--shallow", action="store_true", help="Perform a shallow clone of the Skia repository")
@@ -553,6 +553,8 @@ class SkiaBuildScript:
         if self.revision and not re.fullmatch(r"[0-9a-f]{40}", self.revision):
             parser.error("-revision must be a full 40-character lowercase commit SHA")
         self.variant = args.variant
+        if self.variant == "gpu-simd" and self.platform != "wasm":
+            parser.error("-variant gpu-simd is only supported for wasm")
         self.target = args.target
         self.shallow_clone = args.shallow
         self.create_zip_all = args.zip_all
@@ -629,6 +631,30 @@ class SkiaBuildScript:
             if bootstrap.exists():
                 subprocess.run([str(bootstrap)], check=True)
 
+    def configure_skia(self):
+        if self.variant == "cpu":
+            return
+
+        version = SKIA_SRC_DIR / "include/core/SkMilestone.h"
+        match = re.search(r"^#define SK_MILESTONE ([0-9]+)$", version.read_text(), re.MULTILINE)
+        if not match:
+            raise SystemExit(f"Cannot read the Skia milestone from {version}")
+        if int(match.group(1)) < 160:
+            if self.variant == "gpu-simd":
+                raise SystemExit("The gpu-simd variant requires Skia M160 or later")
+            return
+
+        # Package this same header so consumers see the API Skia compiled.
+        config = SKIA_SRC_DIR / "include/config/SkUserConfig.h"
+        source = config.read_text()
+        define = "#define SK_ENABLE_YUVA_PACKED_422"
+        if re.search(rf"^{define}\b", source, re.MULTILINE):
+            return
+        guard = "#define SkUserConfig_DEFINED\n"
+        if source.count(guard) != 1:
+            raise SystemExit(f"Cannot locate the include guard in {config}")
+        config.write_text(source.replace(guard, f"{guard}{define}\n", 1))
+
     def sync_deps(self):
         os.chdir(SKIA_SRC_DIR)
         colored_print("Syncing Deps...", Colors.OKBLUE)
@@ -695,6 +721,8 @@ class SkiaBuildScript:
         else:
             gn_args += PLATFORM_GN_ARGS[self.platform]
         gn_args += RELEASE_GN_ARGS
+        if self.variant == "gpu-simd":
+            gn_args += "skia_wasm_simd = true\n"
 
         if self.config == 'Debug':
             gn_args += "is_debug = true\n"
@@ -1402,6 +1430,8 @@ class SkiaBuildScript:
         else:
             gn_args = BASIC_GN_ARGS + PLATFORM_GN_ARGS[self.platform]
         gn_args += RELEASE_GN_ARGS
+        if self.variant == "gpu-simd":
+            gn_args += "skia_wasm_simd = true\n"
         target_cpu = ANDROID_ABI_CPU[arch] if self.platform == "android" else arch
         if self.platform == "win":
             # ARM64EC uses GN's ARM64 source/toolchain selection.  The EC ABI
@@ -1558,6 +1588,7 @@ class SkiaBuildScript:
         self.parse_arguments()
         self.setup_depot_tools()
         self.setup_skia_repo()
+        self.configure_skia()
         self.setup_gn_for_windows_arm64()
         self.stabilize_windows_arm64_dep_sync()
 
@@ -1601,7 +1632,7 @@ class SkiaBuildScript:
             self.package_icu_data(BASE_DIR / "share")
 
         # Copy generated Dawn headers (for Graphite WebGPU backend)
-        if self.variant == "gpu":
+        if self.variant != "cpu":
             # Use the first arch's build dir for generated headers (they're the same across archs)
             first_arch = self.archs[0]
             build_dir = TMP_DIR / f"{self.platform}_{self.config}_{first_arch}_{self.variant}"

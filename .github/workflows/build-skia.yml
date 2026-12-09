@@ -25,7 +25,7 @@ on:
         type: boolean
         default: false
       release_tag:
-        description: 'Existing release tag to receive a selected backfill asset (for example chrome/m153); must equal skia_branch'
+        description: 'Existing branch tag for a backfill, or <skia_branch>-attested.<n> for a re-cut from the base release lock'
         required: false
         type: string
         default: ''
@@ -129,12 +129,15 @@ jobs:
       - name: Select requested build cells
         id: select
         env:
+          MILESTONE: ${{ needs.resolve-skia.outputs.milestone }}
           PLATFORMS: ${{ inputs.platforms || 'all' }}
         run: |
           python3 - <<'PY'
           import json, os
 
           cells = json.load(open("tools/skia_matrix.json", encoding="utf-8"))
+          milestone = int(os.environ["MILESTONE"])
+          cells = [cell for cell in cells if milestone >= cell.get("min_milestone", 0)]
           requested = os.environ["PLATFORMS"].strip()
           if requested in ("", "all"):
               # Experimental producer lanes are opt-in and never enter the
@@ -1337,6 +1340,7 @@ jobs:
             ./skia-build-linux-x64-gpu-release/skia-build-linux-x64-gpu-release.zip
             ./skia-build-linux-arm64-gpu-release/skia-build-linux-arm64-gpu-release.zip
             ./skia-build-wasm-wasm32-gpu-release/skia-build-wasm-wasm32-gpu-release.zip
+            ./skia-build-wasm-wasm32-gpu-simd-release/skia-build-wasm-wasm32-gpu-simd-release.zip
             ./skia-build-android-arm64-v8a-gpu-release/skia-build-android-arm64-v8a-gpu-release.zip
             ./skia-build-android-x86_64-gpu-release/skia-build-android-x86_64-gpu-release.zip
             ./Skia.xcframework/Skia.xcframework.zip

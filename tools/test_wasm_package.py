@@ -45,6 +45,14 @@ class FeatureParserTests(unittest.TestCase):
         self.assertEqual(tool.target_features(wasm_with_features("simd128", "sign-ext")), {"simd128", "sign-ext"})
         self.assertEqual(tool.target_features(b"\0asm\1\0\0\0"), set())
 
+    def test_collects_features_from_each_target_features_section(self):
+        name = b"target_features"
+        empty = bytes([len(name)]) + name + b"\0"
+        simd = bytes([len(name)]) + name + b"\1+\7simd128"
+        wasm = b"\0asm\1\0\0\0" + bytes([0, len(empty)]) + empty
+        wasm += bytes([0, len(simd)]) + simd
+        self.assertEqual(tool.target_features(wasm), {"simd128"})
+
     def test_rejects_other_files(self):
         with self.assertRaises(ValueError):
             tool.target_features(b"not wasm")

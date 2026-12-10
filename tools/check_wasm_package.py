@@ -57,6 +57,7 @@ def target_features(wasm: bytes) -> set[str]:
     if wasm[:4] != b"\0asm":
         raise ValueError("not a WebAssembly binary")
     pos = 8
+    features = set()
     while pos < len(wasm):
         section, pos = wasm[pos], pos + 1
         size, pos = leb128(wasm, pos)
@@ -70,7 +71,6 @@ def target_features(wasm: bytes) -> set[str]:
             if wasm[body:body + length] == b"target_features":
                 body += length
                 count, body = leb128(wasm, body)
-                features = set()
                 for _ in range(count):
                     if body >= end:
                         raise ValueError("truncated WebAssembly target feature")
@@ -85,9 +85,10 @@ def target_features(wasm: bytes) -> set[str]:
                     body += length
                 if body != end:
                     raise ValueError("trailing WebAssembly target feature data")
-                return features
+                pos = end
+                continue
         pos = end
-    return set()
+    return features
 
 
 # Mirrors LIBS["wasm"] in build-skia.py; move_libs only warns about a missing one.

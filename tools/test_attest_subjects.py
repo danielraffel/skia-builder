@@ -42,7 +42,7 @@ class AttestSubjectsTest(unittest.TestCase):
     def run_listing(self, work: Path) -> tuple[str, str, str]:
         output = work / "github-output"
         summary = work / "summary"
-        env = {**os.environ, "TEST_MODE": self.test_mode, "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary)}
+        env = {**os.environ, "TEST_MODE": self.test_mode, "MILESTONE": "160", "PLATFORMS": "single", "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary)}
         subprocess.run(["bash", "-c", listing_script(self.job)], cwd=work, env=env, check=True,
                        capture_output=True, text=True)
         cells = (work / "cells.txt").read_text() if (work / "cells.txt").exists() else ""
@@ -75,7 +75,7 @@ class AttestSubjectsTest(unittest.TestCase):
             work = Path(temporary)
             make_cell(work / "cells", "skia-build-mac-universal-gpu-release")
             (work / "cells" / "skia-build-ios-gpu-release.zip").write_bytes(b"second")
-            env = {**os.environ, "TEST_MODE": self.test_mode, "GITHUB_OUTPUT": str(work / "out"), "GITHUB_STEP_SUMMARY": str(work / "sum")}
+            env = {**os.environ, "TEST_MODE": self.test_mode, "MILESTONE": "160", "PLATFORMS": "single", "GITHUB_OUTPUT": str(work / "out"), "GITHUB_STEP_SUMMARY": str(work / "sum")}
             run = subprocess.run(["bash", "-c", listing_script(self.job)], cwd=work, env=env,
                                  capture_output=True, text=True)
             self.assertNotEqual(run.returncode, 0)
@@ -96,7 +96,7 @@ class AttestSubjectsTest(unittest.TestCase):
             work = Path(temporary)
             make_cell(work / "cells", "skia-build-mac-universal-gpu-release")
             (work / "cells" / "skia-build-mac-universal-gpu-release.zip").unlink()
-            env = {**os.environ, "TEST_MODE": self.test_mode, "GITHUB_OUTPUT": str(work / "out"), "GITHUB_STEP_SUMMARY": str(work / "sum")}
+            env = {**os.environ, "TEST_MODE": self.test_mode, "MILESTONE": "160", "PLATFORMS": "single", "GITHUB_OUTPUT": str(work / "out"), "GITHUB_STEP_SUMMARY": str(work / "sum")}
             run = subprocess.run(["bash", "-c", listing_script(self.job)], cwd=work, env=env,
                                  capture_output=True, text=True)
             self.assertNotEqual(run.returncode, 0)
@@ -144,7 +144,7 @@ class AttestNativeSubjectsTest(AttestSubjectsTest):
             work = Path(temporary)
             make_cell(work / "cells", self.NATIVE)
             (work / "cells" / "skia-build-win-x64-gpu-debug.zip").write_bytes(b"second")
-            env = {**os.environ, "TEST_MODE": self.test_mode, "GITHUB_OUTPUT": str(work / "out"), "GITHUB_STEP_SUMMARY": str(work / "sum")}
+            env = {**os.environ, "TEST_MODE": self.test_mode, "MILESTONE": "160", "PLATFORMS": "single", "GITHUB_OUTPUT": str(work / "out"), "GITHUB_STEP_SUMMARY": str(work / "sum")}
             run = subprocess.run(["bash", "-c", listing_script(self.job)], cwd=work, env=env,
                                  capture_output=True, text=True)
             self.assertNotEqual(run.returncode, 0)
@@ -155,7 +155,7 @@ class AttestNativeSubjectsTest(AttestSubjectsTest):
             work = Path(temporary)
             make_cell(work / "cells", self.NATIVE)
             (work / "cells" / f"{self.NATIVE}.zip").unlink()
-            env = {**os.environ, "TEST_MODE": self.test_mode, "GITHUB_OUTPUT": str(work / "out"), "GITHUB_STEP_SUMMARY": str(work / "sum")}
+            env = {**os.environ, "TEST_MODE": self.test_mode, "MILESTONE": "160", "PLATFORMS": "single", "GITHUB_OUTPUT": str(work / "out"), "GITHUB_STEP_SUMMARY": str(work / "sum")}
             run = subprocess.run(["bash", "-c", listing_script(self.job)], cwd=work, env=env,
                                  capture_output=True, text=True)
             self.assertNotEqual(run.returncode, 0)
@@ -172,7 +172,7 @@ class AttestNativeSubjectsTest(AttestSubjectsTest):
             self.assertEqual((subjects, cells), ("", ""))
 
     def failing_listing(self, work: Path) -> subprocess.CompletedProcess:
-        env = {**os.environ, "TEST_MODE": "false", "GITHUB_OUTPUT": str(work / "out"),
+        env = {**os.environ, "TEST_MODE": "false", "MILESTONE": "160", "PLATFORMS": "single", "GITHUB_OUTPUT": str(work / "out"),
                "GITHUB_STEP_SUMMARY": str(work / "sum")}
         return subprocess.run(["bash", "-c", listing_script(self.job)], cwd=work, env=env,
                               capture_output=True, text=True)
@@ -222,7 +222,7 @@ class AppleJobIgnoresNativeCellsTest(unittest.TestCase):
             for name in ("skia-build-mac-universal-gpu-release", "skia-build-linux-x64-gpu-release",
                          "skia-build-win-x64-gpu-debug"):
                 make_cell(work / "cells" / name, name)
-            env = {**os.environ, "TEST_MODE": self.test_mode, "GITHUB_OUTPUT": str(work / "out"), "GITHUB_STEP_SUMMARY": str(work / "sum")}
+            env = {**os.environ, "TEST_MODE": self.test_mode, "MILESTONE": "160", "PLATFORMS": "single", "GITHUB_OUTPUT": str(work / "out"), "GITHUB_STEP_SUMMARY": str(work / "sum")}
             subprocess.run(["bash", "-c", listing_script("attest-apple")], cwd=work, env=env, check=True,
                            capture_output=True, text=True)
             self.assertEqual((work / "cells.txt").read_text().split(), ["skia-build-mac-universal-gpu-release"])

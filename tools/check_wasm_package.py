@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Link and run a Skottie consumer against a packaged Wasm archive.
+
+The archive is extracted, every ``lib*.a`` it ships is linked into a consumer
+with the pinned Emscripten and ``-sERROR_ON_UNDEFINED_SYMBOLS=1``, and the
+result runs under Node.  Every object member is also disassembled: the SIMD
+archive must contain real SIMD instructions (a ``+simd128`` feature tag alone
+proves nothing), and the scalar archive must contain neither the tag nor an
+instruction.
+
+    check_wasm_package.py --emcc <emcc> --archive <name>.zip --variant simd|scalar
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import subprocess
+import sys
+import tempfile
+import zipfile
+from pathlib import Path
+
+CONSUMER = r'''
+#include "modules/skottie/include/Skottie.h"
+#include <cstdio>
+int main() {
+    static const char json[] =
+        "{\"v\":\"5.7.0\",\"fr\":30,\"ip\":0,\"op\":30,\"w\":64,\"h\":64,\"nm\":\"t\","
+        "\"ddd\":0,\"assets\":[],\"layers\":[{\"ddd\":0,\"ind\":1,\"ty\":1,\"nm\":\"s\","
+        "\"sw\":64,\"sh\":64,\"sc\":\"#ff0000\",\"ip\":0,\"op\":30,\"st\":0,"
+        "\"ks\":{\"o\":{\"a\":0,\"k\":100},\"p\":{\"a\":0,\"k\":[32,32,0]}}}]}";
+    auto animation = skottie::Animation::Builder().make(json, sizeof(json) - 1);
+    if (!animation) { std::puts("skottie: parse failed"); return 1; }
+    std::puts("skottie: ok");
+    return 0;
+}
+'''
+
+
+def leb128(data: bytes, pos: int) -> tuple[int, int]:
+    result = shift = 0
+    while True:
+        byte = data[pos]
+        pos += 1
+        result |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return result, pos
+        shift += 7
+
+
+def target_features(wasm: bytes) -> set[str]:
+    """``+name`` entries of the ``target_features`` custom section, if any."""
+    if wasm[:4] != b"\0asm":
+        raise ValueError("not a WebAssembly binary")
+    pos = 8
+    while pos < len(wasm):
+        section, pos = wasm[pos], pos + 1
+        size, pos = leb128(wasm, pos)
+        end = pos + size
+        if section == 0:
+            length, body = leb128(wasm, pos)
+            if wasm[body:body + length] == b"target_features":
+                body += length
+                count, body = leb128(wasm, body)
+                features = set()
+                for _ in range(count):
+                    prefix, body = wasm[body], body + 1
+                    length, body = leb128(wasm, body)
+                    if chr(prefix) == "+":
+                        features.add(wasm[body:body + length].decode())
+                    body += length
+                return features
+        pos = end
+    return set()
+
+
+# Mirrors LIBS["wasm"] in build-skia.py; move_libs only warns about a missing one.
+EXPECTED_LIBS = ("libskia.a", "libskottie.a", "libjsonreader.a", "libskresources.a", "libskshaper.a",
+                 "libsksg.a", "libskparagraph.a", "libsvg.a", "libskunicode_core.a")
+# Skia's Wasm GPU build calls GL; CanvasKit links the same way.
+WHOLE_ARCHIVE_FLAGS = ("-lGL", "-sMAX_WEBGL_VERSION=2")
+UNICODE_BACKENDS = ("libskunicode_icu.a", "libskunicode_libgrapheme.a")
+
+
+def archive_members(path: Path):
+    """``(name, bytes)`` of each object member of an ``ar`` archive."""
+    data = path.read_bytes()
+    if data[:8] != b"!<arch>\n":
+        raise ValueError(f"{path.name} is not an ar archive")
+    pos = 8
+    while pos + 60 <= len(data):
+        name = data[pos:pos + 16].decode("ascii", "replace").strip()
+        size = int(data[pos + 48:pos + 58])
+        body = data[pos + 60:pos + 60 + size]
+        pos += 60 + size + (size & 1)
+        if name in ("/", "//", "/SYM64/") or name.startswith("__.SYMDEF"):
+            continue  # the archive's symbol and long-name tables
+        if body[:4] != b"\0asm":
+            # LTO bitcode or anything else cannot be inspected for SIMD.
+            raise ValueError(f"{path.name}:{name} is not a WebAssembly object; cannot inspect it")
+        yield name, body
+
+
+SIMD_INSTRUCTION = re.compile(r"\b(?:v128|i8x16|i16x8|i32x4|i64x2|f32x4|f64x2)\.[a-z_0-9.]+")
+
+
+def simd_members(libs: list[Path], objdump: str) -> tuple[list[str], list[str]]:
+    """Object members (linked or not) tagged simd128, and those with SIMD instructions."""
+    tagged, executing = [], []
+    with tempfile.TemporaryDirectory() as tmp:
+        for lib in libs:
+            for index, (name, body) in enumerate(archive_members(lib)):
+                label = f"{lib.name}:{name}"
+                if "simd128" in target_features(body):
+                    tagged.append(label)
+                member = Path(tmp) / f"{index}.o"
+                member.write_bytes(body)
+                result = subprocess.run([objdump, "-d", str(member)], capture_output=True, text=True)
+                if result.returncode:
+                    raise RuntimeError(f"cannot disassemble {label}: {result.stderr.strip()[-500:]}")
+                if SIMD_INSTRUCTION.search(result.stdout):
+                    executing.append(label)
+                member.unlink()
+    return tagged, executing
+
+
+def include_root(root: Path) -> Path:
+    found = next(root.rglob("modules/skottie/include/Skottie.h"), None)
+    if found is None:
+        raise SystemExit("the archive ships no modules/skottie/include/Skottie.h")
+    return found.parents[3]
+
+
+def check(emcc: str, archive: Path, variant: str, consumer: str = CONSUMER,
+          node: str = "node", include: Path | None = None,
+          expected: tuple[str, ...] = EXPECTED_LIBS, backends: tuple[str, ...] = UNICODE_BACKENDS,
+          whole_flags: tuple[str, ...] = WHOLE_ARCHIVE_FLAGS) -> list[str]:
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        with zipfile.ZipFile(archive) as bundle:
+            bundle.extractall(work / "pkg")
+        libs = sorted((work / "pkg").rglob("lib*.a"))
+        if not libs:
+            return [f"{archive.name} ships no static libraries"]
+        shipped = {lib.name for lib in libs}
+        missing = [name for name in expected if name not in shipped]
+        if backends and not shipped.intersection(backends):
+            missing.append(" or ".join(backends))
+        if missing:
+            return [f"{archive.name} lacks {', '.join(missing)}"]
+        (work / "consumer.cpp").write_text(consumer)
+        # Skia's Wasm producer builds with is_trivial_abi; the consumer must
+        # pass sk_sp by value the same way.
+        command = [emcc, "-std=c++17", "-O1", "-DSK_TRIVIAL_ABI=[[clang::trivial_abi]]", f"-I{include or include_root(work / 'pkg')}",
+                   str(work / "consumer.cpp"), "-Wl,--start-group", *map(str, libs), "-Wl,--end-group",
+                   "-sERROR_ON_UNDEFINED_SYMBOLS=1", "-sALLOW_MEMORY_GROWTH=1",
+                   "-o", str(work / "consumer.js")]
+        built = subprocess.run(command, capture_output=True, text=True)
+        if built.returncode:
+            return [f"linking the consumer against {archive.name} failed:\n{built.stderr[-4000:]}"]
+        # The smoke link loads only what Skottie needs.  Force every shipped
+        # member into a second, link-only pass so an unresolved reference in
+        # an unused module (SVG, paragraph, ...) still fails the package.
+        whole = subprocess.run(
+            [emcc, "-std=c++17", "-O0", "-DSK_TRIVIAL_ABI=[[clang::trivial_abi]]", str(work / "consumer.cpp"),
+             f"-I{include or include_root(work / 'pkg')}", "-Wl,--whole-archive", *map(str, libs),
+             "-Wl,--no-whole-archive", "-Wl,--no-gc-sections", "-sERROR_ON_UNDEFINED_SYMBOLS=1", "-sALLOW_MEMORY_GROWTH=1",
+             *whole_flags, "-o", str(work / "whole.js")], capture_output=True, text=True)
+        if whole.returncode:
+            return [f"force-linking every member of {archive.name} failed:\n{whole.stderr[-4000:]}"]
+        ran = subprocess.run([node, str(work / "consumer.js")], capture_output=True, text=True, timeout=120)
+        if ran.returncode:
+            return [f"the consumer linked against {archive.name} failed to run:\n{ran.stdout}{ran.stderr}"]
+        objdump = subprocess.run([emcc, "-print-prog-name=llvm-objdump"], capture_output=True,
+                                 text=True).stdout.strip().splitlines()[-1]
+        try:
+            tagged, executing = simd_members(libs, objdump)
+        except (RuntimeError, ValueError) as error:
+            return [str(error)]
+        if variant == "scalar" and (tagged or executing):
+            return [f"{archive.name} is the scalar archive but {len(tagged)} member(s) are tagged simd128 and "
+                    f"{len(executing)} contain SIMD instructions, for example {(tagged + executing)[:3]}"]
+        if variant == "simd" and not executing:
+            return [f"{archive.name} is the SIMD archive but no member contains a SIMD instruction"]
+    return []
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--emcc", required=True)
+    parser.add_argument("--archive", type=Path, required=True)
+    parser.add_argument("--variant", choices=["scalar", "simd"], required=True)
+    args = parser.parse_args(argv)
+    problems = check(args.emcc, args.archive, args.variant)
+    for problem in problems:
+        print(f"check-wasm-package: {problem}", file=sys.stderr)
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

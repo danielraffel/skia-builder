@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Tests for check_wasm_package: link-and-run and SIMD feature checks."""
+
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+import check_wasm_package as tool
+
+EMCC = shutil.which("emcc")
+NODE = shutil.which("node")
+
+PROBE_CONSUMER = '''
+#include <cstdio>
+extern "C" int probe();
+int main() { int v = probe(); std::printf("%d\\n", v); return v == 7 ? 0 : 1; }
+'''
+MISSING_CONSUMER = '''
+extern "C" int not_in_any_archive();
+int main() { return not_in_any_archive(); }
+'''
+
+
+def wasm_with_features(*features: str) -> bytes:
+    body = bytes([len(features)])
+    for name in features:
+        body += b"+" + bytes([len(name)]) + name.encode()
+    payload = bytes([len("target_features")]) + b"target_features" + body
+    return b"\0asm\1\0\0\0" + b"\0" + bytes([len(payload)]) + payload
+
+
+class FeatureParserTests(unittest.TestCase):
+    def test_reads_the_target_features_section(self):
+        self.assertEqual(tool.target_features(wasm_with_features("simd128", "sign-ext")), {"simd128", "sign-ext"})
+        self.assertEqual(tool.target_features(b"\0asm\1\0\0\0"), set())
+
+    def test_rejects_other_files(self):
+        with self.assertRaises(ValueError):
+            tool.target_features(b"not wasm")
+
+
+class ToolchainPresentTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("WASM_TESTS_REQUIRE_EMCC"), "CI sets this so the link tests cannot skip")
+    def test_ci_has_emcc_and_node(self):
+        self.assertTrue(EMCC and NODE, "emcc and node are required for the link-and-run tests")
+
+
+@unittest.skipUnless(EMCC and NODE, "needs emcc and node")
+class LinkAndRunTests(unittest.TestCase):
+    def package(self, root: Path, simd: bool, defines_probe: bool = True, extra_simd: bool = False) -> Path:
+        src = root / "probe.cpp"
+        # A vector add, so a SIMD build really emits SIMD instructions.
+        src.write_text('typedef int v4 __attribute__((vector_size(16)));\n'
+                       'extern "C" int probe() { volatile v4 a = {1, 2, 3, 4}; v4 b = a + a;\n'
+                       '  return b[0] + b[1] + b[2] + b[3] - 13; }\n' if defines_probe else "int unrelated;\n")
+        obj = root / "probe.o"
+        flags = ["-msimd128"] if simd else []
+        subprocess.run([EMCC, "-c", *flags, str(src), "-o", str(obj)], check=True, capture_output=True)
+        lib = root / "libprobe.a"
+        objects = [str(obj)]
+        if extra_simd:  # an object nothing references, so the linker never pulls it in
+            extra = root / "unused.cpp"
+            extra.write_text('extern "C" int unused_simd() { return 1; }\n')
+            subprocess.run([EMCC, "-c", "-msimd128", str(extra), "-o", str(root / "unused.o")],
+                           check=True, capture_output=True)
+            objects.append(str(root / "unused.o"))
+        subprocess.run([EMCC.replace("emcc", "emar"), "rcs", str(lib), *objects], check=True, capture_output=True)
+        archive = root / "pkg.zip"
+        with zipfile.ZipFile(archive, "w") as bundle:
+            bundle.write(lib, "wasm/lib/Release/libprobe.a")
+        return archive
+
+    def check(self, archive, variant, consumer=PROBE_CONSUMER):
+        with tempfile.TemporaryDirectory() as inc:
+            return tool.check(EMCC, archive, variant, consumer, NODE, Path(inc),
+                              expected=("libprobe.a",), backends=(), whole_flags=())
+
+    def test_a_simd_tag_without_simd_instructions_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "empty.cpp").write_text('extern "C" int probe() { return 7; }\n')
+            subprocess.run([EMCC, "-c", "-msimd128", str(root / "empty.cpp"), "-o", str(root / "e.o")],
+                           check=True, capture_output=True)
+            subprocess.run([EMCC.replace("emcc", "emar"), "rcs", str(root / "libprobe.a"), str(root / "e.o")],
+                           check=True)
+            archive = root / "pkg.zip"
+            with zipfile.ZipFile(archive, "w") as bundle:
+                bundle.write(root / "libprobe.a", "wasm/lib/Release/libprobe.a")
+            problems = self.check(archive, "simd")
+            self.assertTrue(problems and "no member contains a SIMD instruction" in problems[0], problems)
+
+    def test_scalar_and_simd_archives_pass_their_own_variant_only(self):
+        for simd, variant, ok in ((False, "scalar", True), (True, "simd", True),
+                                  (False, "simd", False), (True, "scalar", False)):
+            with self.subTest(simd=simd, variant=variant), tempfile.TemporaryDirectory() as tmp:
+                archive = self.package(Path(tmp), simd)
+                self.assertEqual(self.check(archive, variant) == [], ok)
+
+    def test_a_scalar_archive_with_an_unlinked_simd_member_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = self.package(Path(tmp), False, extra_simd=True)
+            problems = self.check(archive, "scalar")
+            self.assertTrue(problems and "tagged simd128" in problems[0], problems)
+
+    def test_the_consumer_uses_skias_trivial_abi(self):
+        self.assertIn("-DSK_TRIVIAL_ABI=[[clang::trivial_abi]]", Path(tool.__file__).read_text())
+
+    def test_an_archive_missing_an_expected_library_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as inc:
+            archive = self.package(Path(tmp), False)
+            problems = tool.check(EMCC, archive, "scalar", PROBE_CONSUMER, NODE, Path(inc))
+            self.assertTrue(problems and "lacks libskia.a" in problems[0], problems)
+            self.assertIn("libskunicode_icu.a or libskunicode_libgrapheme.a", problems[0])
+
+    def test_a_disassembly_failure_fails_the_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = self.package(Path(tmp), False)
+            fake = Path(tmp) / "objdump"
+            fake.write_text("#!/bin/sh\necho boom >&2\nexit 1\n")
+            fake.chmod(0o755)
+            with zipfile.ZipFile(archive) as bundle:
+                bundle.extractall(Path(tmp) / "x")
+            libs = sorted((Path(tmp) / "x").rglob("lib*.a"))
+            with self.assertRaisesRegex(RuntimeError, "cannot disassemble"):
+                tool.simd_members(libs, str(fake))
+
+    def test_the_expected_libraries_match_the_build(self):
+        build = (Path(tool.__file__).resolve().parent.parent / "build-skia.py").read_text()
+        wasm = build[build.index('    "wasm": [\n        "libskia.a"'):]
+        wasm = wasm[:wasm.index("],")]
+        for name in tool.EXPECTED_LIBS:
+            self.assertIn(f'"{name}"', wasm)
+
+    def test_an_unresolved_reference_in_an_unused_member_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = self.package(root, False)
+            (root / "broken.cpp").write_text('extern "C" int missing_dep();\nextern "C" int uses_it() { return missing_dep(); }\n')
+            subprocess.run([EMCC, "-c", str(root / "broken.cpp"), "-o", str(root / "broken.o")],
+                           check=True, capture_output=True)
+            subprocess.run([EMCC.replace("emcc", "emar"), "rcs", str(root / "libbroken.a"), str(root / "broken.o")],
+                           check=True)
+            with zipfile.ZipFile(archive, "a") as bundle:
+                bundle.write(root / "libbroken.a", "wasm/lib/Release/libbroken.a")
+            problems = self.check(archive, "scalar")
+            self.assertTrue(problems and "force-linking every member" in problems[0], problems)
+
+    def test_a_bitcode_member_cannot_be_inspected_and_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "lto.cpp").write_text('extern "C" int probe() { return 7; }\n')
+            subprocess.run([EMCC, "-c", "-flto", "-msimd128", str(root / "lto.cpp"), "-o", str(root / "lto.o")],
+                           check=True, capture_output=True)
+            subprocess.run([EMCC.replace("emcc", "emar"), "rcs", str(root / "libprobe.a"), str(root / "lto.o")],
+                           check=True)
+            archive = root / "pkg.zip"
+            with zipfile.ZipFile(archive, "w") as bundle:
+                bundle.write(root / "libprobe.a", "wasm/lib/Release/libprobe.a")
+            problems = self.check(archive, "scalar")
+            self.assertTrue(problems and "not a WebAssembly object" in problems[0], problems)
+
+    def test_an_unresolved_symbol_fails_the_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = self.package(Path(tmp), False)
+            problems = self.check(archive, "scalar", MISSING_CONSUMER)
+            self.assertTrue(problems and "linking the consumer" in problems[0], problems)
+
+    def test_an_archive_missing_a_symbol_the_consumer_needs_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = self.package(Path(tmp), False, defines_probe=False)
+            self.assertTrue(self.check(archive, "scalar"))
+
+
+if __name__ == "__main__":
+    unittest.main()

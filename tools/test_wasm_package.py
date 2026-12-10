@@ -51,14 +51,21 @@ class ToolchainPresentTests(unittest.TestCase):
 
 @unittest.skipUnless(EMCC and NODE, "needs emcc and node")
 class LinkAndRunTests(unittest.TestCase):
-    def package(self, root: Path, simd: bool, defines_probe: bool = True) -> Path:
+    def package(self, root: Path, simd: bool, defines_probe: bool = True, extra_simd: bool = False) -> Path:
         src = root / "probe.cpp"
         src.write_text('extern "C" int probe() { return 7; }\n' if defines_probe else "int unrelated;\n")
         obj = root / "probe.o"
         flags = ["-msimd128"] if simd else []
         subprocess.run([EMCC, "-c", *flags, str(src), "-o", str(obj)], check=True, capture_output=True)
         lib = root / "libprobe.a"
-        subprocess.run([EMCC.replace("emcc", "emar"), "rcs", str(lib), str(obj)], check=True, capture_output=True)
+        objects = [str(obj)]
+        if extra_simd:  # an object nothing references, so the linker never pulls it in
+            extra = root / "unused.cpp"
+            extra.write_text('extern "C" int unused_simd() { return 1; }\n')
+            subprocess.run([EMCC, "-c", "-msimd128", str(extra), "-o", str(root / "unused.o")],
+                           check=True, capture_output=True)
+            objects.append(str(root / "unused.o"))
+        subprocess.run([EMCC.replace("emcc", "emar"), "rcs", str(lib), *objects], check=True, capture_output=True)
         archive = root / "pkg.zip"
         with zipfile.ZipFile(archive, "w") as bundle:
             bundle.write(lib, "wasm/lib/Release/libprobe.a")
@@ -74,6 +81,15 @@ class LinkAndRunTests(unittest.TestCase):
             with self.subTest(simd=simd, variant=variant), tempfile.TemporaryDirectory() as tmp:
                 archive = self.package(Path(tmp), simd)
                 self.assertEqual(self.check(archive, variant) == [], ok)
+
+    def test_a_scalar_archive_with_an_unlinked_simd_member_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = self.package(Path(tmp), False, extra_simd=True)
+            problems = self.check(archive, "scalar")
+            self.assertTrue(problems and "use simd128" in problems[0], problems)
+
+    def test_the_consumer_uses_skias_trivial_abi(self):
+        self.assertIn("-DSK_TRIVIAL_ABI=[[clang::trivial_abi]]", Path(tool.__file__).read_text())
 
     def test_an_unresolved_symbol_fails_the_link(self):
         with tempfile.TemporaryDirectory() as tmp:

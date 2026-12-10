@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for check_wasm_package: link-and-run and SIMD feature checks."""
 
+import os
 import shutil
 import subprocess
 import tempfile
@@ -40,6 +41,12 @@ class FeatureParserTests(unittest.TestCase):
     def test_rejects_other_files(self):
         with self.assertRaises(ValueError):
             tool.target_features(b"not wasm")
+
+
+class ToolchainPresentTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("WASM_TESTS_REQUIRE_EMCC"), "CI sets this so the link tests cannot skip")
+    def test_ci_has_emcc_and_node(self):
+        self.assertTrue(EMCC and NODE, "emcc and node are required for the link-and-run tests")
 
 
 @unittest.skipUnless(EMCC and NODE, "needs emcc and node")

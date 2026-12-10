@@ -150,6 +150,8 @@ class BuildConfigurationTests(unittest.TestCase):
                     self.assertNotIn("wasm32\"", gn_args)
                     self.assertEqual("skia_wasm_simd = true" in gn_args, variant == "gpu-simd")
                     self.assertIn("skia_use_webgl = true", gn_args)
+                    self.assertIn("skia_enable_skottie = true", gn_args)
+                    self.assertNotIn("skia_enable_skottie = false", gn_args)
 
     def test_simd_rejects_older_skia_revisions_before_compiling(self):
         with tempfile.TemporaryDirectory() as tmp:

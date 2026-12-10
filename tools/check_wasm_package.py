@@ -122,17 +122,30 @@ def archive_members(path: Path):
         if header[58:60] != b"`\n":
             raise ValueError(f"{path.name} has an invalid ar header trailer")
         name = header[:16].decode("ascii", "replace").strip()
-        try:
-            size = int(header[48:58].decode("ascii").strip())
-        except (UnicodeDecodeError, ValueError) as error:
-            raise ValueError(f"{path.name}:{name} has an invalid member size") from error
+        def number(start: int, end: int, base: int, field: str) -> int:
+            try:
+                text = header[start:end].decode("ascii").strip()
+            except UnicodeDecodeError as error:
+                raise ValueError(f"{path.name}:{name} has an invalid {field}") from error
+            digits = "0123456789" if base == 10 else "01234567"
+            if not text or any(char not in digits for char in text):
+                raise ValueError(f"{path.name}:{name} has an invalid {field}")
+            return int(text, base)
+
+        number(16, 28, 10, "timestamp")
+        number(28, 34, 10, "uid")
+        number(34, 40, 10, "gid")
+        number(40, 48, 8, "mode")
+        size = number(48, 58, 10, "member size")
         body_start = pos + 60
         body_end = body_start + size
         if body_end > len(data):
             raise ValueError(f"{path.name}:{name} has a truncated member")
-        pos = body_end + (size & 1)
-        if pos > len(data):
-            raise ValueError(f"{path.name}:{name} is missing its padding byte")
+        pos = body_end
+        if size & 1:
+            if pos >= len(data) or data[pos:pos + 1] != b"\n":
+                raise ValueError(f"{path.name}:{name} has an invalid padding byte")
+            pos += 1
         body = data[body_start:body_end]
         if name in ("/", "//", "/SYM64/") or name.startswith("__.SYMDEF"):
             continue  # the archive's symbol and long-name tables

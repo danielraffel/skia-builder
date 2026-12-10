@@ -58,10 +58,15 @@ class ArchiveParserTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "truncated ar header"):
                 list(tool.archive_members(trailing))
 
-            header = bytearray(b" " * 60)
-            header[:8] = b"member.o"
-            header[48:58] = b"10        "
-            header[58:60] = b"`\n"
+            header = bytearray(
+                b"member.o/".ljust(16, b" ")
+                + b"0".ljust(12, b" ")
+                + b"0".ljust(6, b" ")
+                + b"0".ljust(6, b" ")
+                + b"100644".ljust(8, b" ")
+                + b"10".ljust(10, b" ")
+                + b"`\n"
+            )
             truncated = Path(tmp) / "truncated.a"
             truncated.write_bytes(b"!<arch>\n" + header + b"abc")
             with self.assertRaisesRegex(ValueError, "truncated member"):
@@ -80,6 +85,27 @@ class ArchiveParserTests(unittest.TestCase):
             bad_size.write_bytes(b"!<arch>\n" + bad_header)
             with self.assertRaisesRegex(ValueError, "invalid member size"):
                 list(tool.archive_members(bad_size))
+
+            for start, end, value, message in (
+                (16, 28, b"-1", "invalid timestamp"),
+                (28, 34, b"x", "invalid uid"),
+                (34, 40, b"x", "invalid gid"),
+                (40, 48, b"9", "invalid mode"),
+            ):
+                with self.subTest(message=message):
+                    bad_field = bytearray(header)
+                    bad_field[start:end] = value.ljust(end - start, b" ")
+                    candidate = Path(tmp) / (message.replace(" ", "-") + ".a")
+                    candidate.write_bytes(b"!<arch>\n" + bad_field)
+                    with self.assertRaisesRegex(ValueError, message):
+                        list(tool.archive_members(candidate))
+
+            bad_padding = Path(tmp) / "bad-padding.a"
+            bad_field = bytearray(header)
+            bad_field[48:58] = b"1".ljust(10, b" ")
+            bad_padding.write_bytes(b"!<arch>\n" + bad_field + b"x!")
+            with self.assertRaisesRegex(ValueError, "invalid padding byte"):
+                list(tool.archive_members(bad_padding))
 
 
 class ToolchainPresentTests(unittest.TestCase):

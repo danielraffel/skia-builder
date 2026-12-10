@@ -136,10 +136,10 @@ def archive_members(path: Path):
         header = data[pos:pos + 60]
         if header[58:60] != b"`\n":
             raise ValueError(f"{path.name} has an invalid ar header trailer")
-        name = header[:16].decode("ascii", "replace").rstrip()
+        name = header[:16].decode("ascii", "replace").rstrip(" ")
         def number(start: int, end: int, base: int, field: str) -> int:
             try:
-                text = header[start:end].decode("ascii").strip()
+                text = header[start:end].decode("ascii").strip(" ")
             except UnicodeDecodeError as error:
                 raise ValueError(f"{path.name}:{name} has an invalid {field}") from error
             digits = "0123456789" if base == 10 else "01234567"

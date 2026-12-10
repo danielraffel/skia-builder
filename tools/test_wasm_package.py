@@ -50,6 +50,38 @@ class FeatureParserTests(unittest.TestCase):
             tool.target_features(b"not wasm")
 
 
+class ArchiveParserTests(unittest.TestCase):
+    def test_rejects_trailing_bytes_and_truncated_members(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trailing = Path(tmp) / "trailing.a"
+            trailing.write_bytes(b"!<arch>\ntrailing")
+            with self.assertRaisesRegex(ValueError, "truncated ar header"):
+                list(tool.archive_members(trailing))
+
+            header = bytearray(b" " * 60)
+            header[:8] = b"member.o"
+            header[48:58] = b"10        "
+            header[58:60] = b"`\n"
+            truncated = Path(tmp) / "truncated.a"
+            truncated.write_bytes(b"!<arch>\n" + header + b"abc")
+            with self.assertRaisesRegex(ValueError, "truncated member"):
+                list(tool.archive_members(truncated))
+
+            bad_trailer = Path(tmp) / "bad-trailer.a"
+            bad_header = bytearray(header)
+            bad_header[58:60] = b"xx"
+            bad_trailer.write_bytes(b"!<arch>\n" + bad_header)
+            with self.assertRaisesRegex(ValueError, "invalid ar header trailer"):
+                list(tool.archive_members(bad_trailer))
+
+            bad_size = Path(tmp) / "bad-size.a"
+            bad_header = bytearray(header)
+            bad_header[48:58] = b"bad       "
+            bad_size.write_bytes(b"!<arch>\n" + bad_header)
+            with self.assertRaisesRegex(ValueError, "invalid member size"):
+                list(tool.archive_members(bad_size))
+
+
 class ToolchainPresentTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("WASM_TESTS_REQUIRE_EMCC"), "CI sets this so the link tests cannot skip")
     def test_ci_has_emcc_and_node(self):

@@ -115,11 +115,25 @@ def archive_members(path: Path):
     if data[:8] != b"!<arch>\n":
         raise ValueError(f"{path.name} is not an ar archive")
     pos = 8
-    while pos + 60 <= len(data):
-        name = data[pos:pos + 16].decode("ascii", "replace").strip()
-        size = int(data[pos + 48:pos + 58])
-        body = data[pos + 60:pos + 60 + size]
-        pos += 60 + size + (size & 1)
+    while pos < len(data):
+        if len(data) - pos < 60:
+            raise ValueError(f"{path.name} has a truncated ar header")
+        header = data[pos:pos + 60]
+        if header[58:60] != b"`\n":
+            raise ValueError(f"{path.name} has an invalid ar header trailer")
+        name = header[:16].decode("ascii", "replace").strip()
+        try:
+            size = int(header[48:58].decode("ascii").strip())
+        except (UnicodeDecodeError, ValueError) as error:
+            raise ValueError(f"{path.name}:{name} has an invalid member size") from error
+        body_start = pos + 60
+        body_end = body_start + size
+        if body_end > len(data):
+            raise ValueError(f"{path.name}:{name} has a truncated member")
+        pos = body_end + (size & 1)
+        if pos > len(data):
+            raise ValueError(f"{path.name}:{name} is missing its padding byte")
+        body = data[body_start:body_end]
         if name in ("/", "//", "/SYM64/") or name.startswith("__.SYMDEF"):
             continue  # the archive's symbol and long-name tables
         if body[:4] != b"\0asm":

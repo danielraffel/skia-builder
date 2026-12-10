@@ -13,6 +13,7 @@ instruction.
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -80,6 +81,32 @@ EXPECTED_LIBS = ("libskia.a", "libskottie.a", "libjsonreader.a", "libskresources
 # Skia's Wasm GPU build calls GL; CanvasKit links the same way.
 WHOLE_ARCHIVE_FLAGS = ("-lGL", "-sMAX_WEBGL_VERSION=2")
 UNICODE_BACKENDS = ("libskunicode_icu.a", "libskunicode_libgrapheme.a")
+
+
+def llvm_objdump(emcc: str) -> str:
+    """Resolve the objdump shipped with the Emscripten toolchain."""
+    try:
+        result = subprocess.run([emcc, "-print-search-dirs"], capture_output=True, text=True)
+    except OSError as error:
+        raise RuntimeError(f"cannot query Emscripten search dirs: {error}") from error
+    if result.returncode:
+        raise RuntimeError(f"Emscripten search-dirs query failed: {result.stderr.strip()[-500:]}")
+    entries = []
+    for line in result.stdout.splitlines():
+        key, separator, value = line.partition("=")
+        if key.strip() == "programs:" and separator:
+            entries.append(value)
+    if len(entries) != 1 or not entries[0]:
+        raise RuntimeError("Emscripten search dirs have no unique programs path")
+    for item in entries[0].split(os.pathsep):
+        root = Path(item)
+        if not item or not root.is_absolute():
+            raise RuntimeError("Emscripten programs path must contain absolute directories")
+        for name in ("llvm-objdump", "llvm-objdump.exe"):
+            candidate = root / name
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+    raise RuntimeError("Emscripten search dirs contain no executable llvm-objdump")
 
 
 def archive_members(path: Path):
@@ -151,29 +178,27 @@ def check(emcc: str, archive: Path, variant: str, consumer: str = CONSUMER,
         (work / "consumer.cpp").write_text(consumer)
         # Skia's Wasm producer builds with is_trivial_abi; the consumer must
         # pass sk_sp by value the same way.
-        command = [emcc, "-std=c++17", "-O1", "-DSK_TRIVIAL_ABI=[[clang::trivial_abi]]", f"-I{include or include_root(work / 'pkg')}",
+        command = [emcc, "-std=c++20", "-O1", "-DSK_TRIVIAL_ABI=[[clang::trivial_abi]]", f"-I{include or include_root(work / 'pkg')}",
                    str(work / "consumer.cpp"), "-Wl,--start-group", *map(str, libs), "-Wl,--end-group",
                    "-sERROR_ON_UNDEFINED_SYMBOLS=1", "-sALLOW_MEMORY_GROWTH=1",
                    "-o", str(work / "consumer.js")]
         built = subprocess.run(command, capture_output=True, text=True)
         if built.returncode:
             return [f"linking the consumer against {archive.name} failed:\n{built.stderr[-4000:]}"]
-        # The smoke link loads only what Skottie needs.  Force every shipped
-        # member into a second, link-only pass so an unresolved reference in
-        # an unused module (SVG, paragraph, ...) still fails the package.
+        # Skia repeats some definitions across archives. Allow those while
+        # force-linking every member to catch unresolved references.
         whole = subprocess.run(
-            [emcc, "-std=c++17", "-O0", "-DSK_TRIVIAL_ABI=[[clang::trivial_abi]]", str(work / "consumer.cpp"),
+            [emcc, "-std=c++20", "-O0", "-DSK_TRIVIAL_ABI=[[clang::trivial_abi]]", str(work / "consumer.cpp"),
              f"-I{include or include_root(work / 'pkg')}", "-Wl,--whole-archive", *map(str, libs),
              "-Wl,--no-whole-archive", "-Wl,--no-gc-sections", "-sERROR_ON_UNDEFINED_SYMBOLS=1", "-sALLOW_MEMORY_GROWTH=1",
-             *whole_flags, "-o", str(work / "whole.js")], capture_output=True, text=True)
+             "-Wl,--allow-multiple-definition", *whole_flags, "-o", str(work / "whole.js")], capture_output=True, text=True)
         if whole.returncode:
             return [f"force-linking every member of {archive.name} failed:\n{whole.stderr[-4000:]}"]
         ran = subprocess.run([node, str(work / "consumer.js")], capture_output=True, text=True, timeout=120)
         if ran.returncode:
             return [f"the consumer linked against {archive.name} failed to run:\n{ran.stdout}{ran.stderr}"]
-        objdump = subprocess.run([emcc, "-print-prog-name=llvm-objdump"], capture_output=True,
-                                 text=True).stdout.strip().splitlines()[-1]
         try:
+            objdump = llvm_objdump(emcc)
             tagged, executing = simd_members(libs, objdump)
         except (RuntimeError, ValueError) as error:
             return [str(error)]

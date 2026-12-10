@@ -3,14 +3,17 @@
 
 The archive is extracted, every ``lib*.a`` it ships is linked into a consumer
 with the pinned Emscripten and ``-sERROR_ON_UNDEFINED_SYMBOLS=1``, and the
-result runs under Node.  The linked binary's ``target_features`` section must
-carry ``+simd128`` for the SIMD archive and must not for the scalar one.
+result runs under Node.  Every object member is also disassembled: the SIMD
+archive must contain real SIMD instructions (a ``+simd128`` feature tag alone
+proves nothing), and the scalar archive must contain neither the tag nor an
+instruction.
 
     check_wasm_package.py --emcc <emcc> --archive <name>.zip --variant simd|scalar
 """
 from __future__ import annotations
 
 import argparse
+import re
 import subprocess
 import sys
 import tempfile
@@ -86,10 +89,25 @@ def archive_members(path: Path):
             yield name, body
 
 
-def simd_members(libs: list[Path]) -> list[str]:
-    """Every object member, linked or not, that requires simd128."""
-    return [f"{lib.name}:{name}" for lib in libs for name, body in archive_members(lib)
-            if "simd128" in target_features(body)]
+SIMD_INSTRUCTION = re.compile(r"\b(?:v128|i8x16|i16x8|i32x4|i64x2|f32x4|f64x2)\.[a-z_0-9.]+")
+
+
+def simd_members(libs: list[Path], objdump: str) -> tuple[list[str], list[str]]:
+    """Object members (linked or not) tagged simd128, and those with SIMD instructions."""
+    tagged, executing = [], []
+    with tempfile.TemporaryDirectory() as tmp:
+        for lib in libs:
+            for index, (name, body) in enumerate(archive_members(lib)):
+                label = f"{lib.name}:{name}"
+                if "simd128" in target_features(body):
+                    tagged.append(label)
+                member = Path(tmp) / f"{index}.o"
+                member.write_bytes(body)
+                text = subprocess.run([objdump, "-d", str(member)], capture_output=True, text=True).stdout
+                if SIMD_INSTRUCTION.search(text):
+                    executing.append(label)
+                member.unlink()
+    return tagged, executing
 
 
 def include_root(root: Path) -> Path:
@@ -121,17 +139,14 @@ def check(emcc: str, archive: Path, variant: str, consumer: str = CONSUMER,
         ran = subprocess.run([node, str(work / "consumer.js")], capture_output=True, text=True, timeout=120)
         if ran.returncode:
             return [f"the consumer linked against {archive.name} failed to run:\n{ran.stdout}{ran.stderr}"]
-        simd = simd_members(libs)
-        if variant == "scalar" and simd:
-            return [f"{archive.name} is the scalar archive but {len(simd)} member(s) use simd128, "
-                    f"for example {simd[:3]}"]
-        if variant == "simd" and not simd:
-            return [f"{archive.name} is the SIMD archive but no member uses simd128"]
-        features = target_features((work / "consumer.wasm").read_bytes())
-        if variant == "simd" and "simd128" not in features:
-            return [f"{archive.name} is the SIMD archive but its binary lacks simd128 (has {sorted(features)})"]
-        if variant == "scalar" and "simd128" in features:
-            return [f"{archive.name} is the scalar archive but its binary uses simd128"]
+        objdump = subprocess.run([emcc, "-print-prog-name=llvm-objdump"], capture_output=True,
+                                 text=True).stdout.strip().splitlines()[-1]
+        tagged, executing = simd_members(libs, objdump)
+        if variant == "scalar" and (tagged or executing):
+            return [f"{archive.name} is the scalar archive but {len(tagged)} member(s) are tagged simd128 and "
+                    f"{len(executing)} contain SIMD instructions, for example {(tagged + executing)[:3]}"]
+        if variant == "simd" and not executing:
+            return [f"{archive.name} is the SIMD archive but no member contains a SIMD instruction"]
     return []
 
 

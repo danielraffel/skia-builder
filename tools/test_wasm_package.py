@@ -17,7 +17,7 @@ NODE = shutil.which("node")
 PROBE_CONSUMER = '''
 #include <cstdio>
 extern "C" int probe();
-int main() { std::printf("%d\\n", probe()); return 0; }
+int main() { int v = probe(); std::printf("%d\\n", v); return v == 7 ? 0 : 1; }
 '''
 MISSING_CONSUMER = '''
 extern "C" int not_in_any_archive();
@@ -53,7 +53,10 @@ class ToolchainPresentTests(unittest.TestCase):
 class LinkAndRunTests(unittest.TestCase):
     def package(self, root: Path, simd: bool, defines_probe: bool = True, extra_simd: bool = False) -> Path:
         src = root / "probe.cpp"
-        src.write_text('extern "C" int probe() { return 7; }\n' if defines_probe else "int unrelated;\n")
+        # A vector add, so a SIMD build really emits SIMD instructions.
+        src.write_text('typedef int v4 __attribute__((vector_size(16)));\n'
+                       'extern "C" int probe() { volatile v4 a = {1, 2, 3, 4}; v4 b = a + a;\n'
+                       '  return b[0] + b[1] + b[2] + b[3] - 13; }\n' if defines_probe else "int unrelated;\n")
         obj = root / "probe.o"
         flags = ["-msimd128"] if simd else []
         subprocess.run([EMCC, "-c", *flags, str(src), "-o", str(obj)], check=True, capture_output=True)
@@ -75,6 +78,20 @@ class LinkAndRunTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as inc:
             return tool.check(EMCC, archive, variant, consumer, NODE, Path(inc))
 
+    def test_a_simd_tag_without_simd_instructions_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "empty.cpp").write_text('extern "C" int probe() { return 7; }\n')
+            subprocess.run([EMCC, "-c", "-msimd128", str(root / "empty.cpp"), "-o", str(root / "e.o")],
+                           check=True, capture_output=True)
+            subprocess.run([EMCC.replace("emcc", "emar"), "rcs", str(root / "libprobe.a"), str(root / "e.o")],
+                           check=True)
+            archive = root / "pkg.zip"
+            with zipfile.ZipFile(archive, "w") as bundle:
+                bundle.write(root / "libprobe.a", "wasm/lib/Release/libprobe.a")
+            problems = self.check(archive, "simd")
+            self.assertTrue(problems and "no member contains a SIMD instruction" in problems[0], problems)
+
     def test_scalar_and_simd_archives_pass_their_own_variant_only(self):
         for simd, variant, ok in ((False, "scalar", True), (True, "simd", True),
                                   (False, "simd", False), (True, "scalar", False)):
@@ -86,7 +103,7 @@ class LinkAndRunTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             archive = self.package(Path(tmp), False, extra_simd=True)
             problems = self.check(archive, "scalar")
-            self.assertTrue(problems and "use simd128" in problems[0], problems)
+            self.assertTrue(problems and "tagged simd128" in problems[0], problems)
 
     def test_the_consumer_uses_skias_trivial_abi(self):
         self.assertIn("-DSK_TRIVIAL_ABI=[[clang::trivial_abi]]", Path(tool.__file__).read_text())

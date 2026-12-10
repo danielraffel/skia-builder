@@ -81,6 +81,14 @@ class ArchiveParserTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "not a WebAssembly object"):
                 list(tool.archive_members(disguised_path))
 
+            leading = bytearray(header)
+            leading[:16] = b" /".ljust(16, b" ")
+            leading[48:58] = b"0".ljust(10, b" ")
+            leading_path = Path(tmp) / "leading.a"
+            leading_path.write_bytes(b"!<arch>\n" + leading)
+            with self.assertRaisesRegex(ValueError, "not a WebAssembly object"):
+                list(tool.archive_members(leading_path))
+
             truncated = Path(tmp) / "truncated.a"
             truncated.write_bytes(b"!<arch>\n" + header + b"abc")
             with self.assertRaisesRegex(ValueError, "truncated member"):

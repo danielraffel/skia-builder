@@ -67,6 +67,11 @@ class ArchiveParserTests(unittest.TestCase):
                 + b"10".ljust(10, b" ")
                 + b"`\n"
             )
+            special = bytearray(b"//".ljust(16, b" ") + b" " * 32 + b"0".ljust(10, b" ") + b"`\n")
+            special_path = Path(tmp) / "special.a"
+            special_path.write_bytes(b"!<arch>\n" + special)
+            self.assertEqual(list(tool.archive_members(special_path)), [])
+
             truncated = Path(tmp) / "truncated.a"
             truncated.write_bytes(b"!<arch>\n" + header + b"abc")
             with self.assertRaisesRegex(ValueError, "truncated member"):

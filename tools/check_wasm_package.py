@@ -132,10 +132,12 @@ def archive_members(path: Path):
                 raise ValueError(f"{path.name}:{name} has an invalid {field}")
             return int(text, base)
 
-        number(16, 28, 10, "timestamp")
-        number(28, 34, 10, "uid")
-        number(34, 40, 10, "gid")
-        number(40, 48, 8, "mode")
+        special = name in ("/", "//", "/SYM64/") or name.startswith("__.SYMDEF")
+        if not special:
+            number(16, 28, 10, "timestamp")
+            number(28, 34, 10, "uid")
+            number(34, 40, 10, "gid")
+            number(40, 48, 8, "mode")
         size = number(48, 58, 10, "member size")
         body_start = pos + 60
         body_end = body_start + size
@@ -147,7 +149,7 @@ def archive_members(path: Path):
                 raise ValueError(f"{path.name}:{name} has an invalid padding byte")
             pos += 1
         body = data[body_start:body_end]
-        if name in ("/", "//", "/SYM64/") or name.startswith("__.SYMDEF"):
+        if special:
             continue  # the archive's symbol and long-name tables
         if body[:4] != b"\0asm":
             # LTO bitcode or anything else cannot be inspected for SIMD.

@@ -72,6 +72,15 @@ class ArchiveParserTests(unittest.TestCase):
             special_path.write_bytes(b"!<arch>\n" + special)
             self.assertEqual(list(tool.archive_members(special_path)), [])
 
+            disguised = bytearray(special)
+            disguised[:16] = b"__.SYMDEFevil".ljust(16, b" ")
+            disguised[16:48] = header[16:48]
+            disguised[48:58] = b"0".ljust(10, b" ")
+            disguised_path = Path(tmp) / "disguised.a"
+            disguised_path.write_bytes(b"!<arch>\n" + disguised)
+            with self.assertRaisesRegex(ValueError, "not a WebAssembly object"):
+                list(tool.archive_members(disguised_path))
+
             truncated = Path(tmp) / "truncated.a"
             truncated.write_bytes(b"!<arch>\n" + header + b"abc")
             with self.assertRaisesRegex(ValueError, "truncated member"):
@@ -111,6 +120,25 @@ class ArchiveParserTests(unittest.TestCase):
             bad_padding.write_bytes(b"!<arch>\n" + bad_field + b"x!")
             with self.assertRaisesRegex(ValueError, "invalid padding byte"):
                 list(tool.archive_members(bad_padding))
+
+
+class PackageExtractionTests(unittest.TestCase):
+    def test_rejects_unsafe_and_oversized_packages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            unsafe = root / "unsafe.zip"
+            with zipfile.ZipFile(unsafe, "w") as bundle:
+                bundle.writestr("../escape", "x")
+            with self.assertRaisesRegex(ValueError, "unsafe member path"):
+                tool.extract_package(unsafe, root / "unsafe-out")
+
+            oversized = root / "oversized.zip"
+            with zipfile.ZipFile(oversized, "w") as bundle:
+                bundle.writestr("one", "x")
+                bundle.writestr("two", "x")
+            with mock.patch.object(tool, "MAX_PACKAGE_ENTRIES", 1):
+                with self.assertRaisesRegex(ValueError, "package member limit"):
+                    tool.extract_package(oversized, root / "oversized-out")
 
 
 class ToolchainPresentTests(unittest.TestCase):

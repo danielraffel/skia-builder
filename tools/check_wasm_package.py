@@ -19,7 +19,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 CONSUMER = r'''
 #include "modules/skottie/include/Skottie.h"
@@ -81,6 +81,12 @@ EXPECTED_LIBS = ("libskia.a", "libskottie.a", "libjsonreader.a", "libskresources
 # Skia's Wasm GPU build calls GL; CanvasKit links the same way.
 WHOLE_ARCHIVE_FLAGS = ("-lGL", "-sMAX_WEBGL_VERSION=2")
 UNICODE_BACKENDS = ("libskunicode_icu.a", "libskunicode_libgrapheme.a")
+MAX_PACKAGE_ENTRIES = 8_192
+MAX_PACKAGE_COMPRESSED_BYTES = 128 * 1024 * 1024
+MAX_PACKAGE_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
+MAX_PACKAGE_MEMBER_BYTES = 64 * 1024 * 1024
+MAX_AR_BYTES = 256 * 1024 * 1024
+MAX_AR_MEMBERS = 100_000
 
 
 def llvm_objdump(emcc: str) -> str:
@@ -111,11 +117,20 @@ def llvm_objdump(emcc: str) -> str:
 
 def archive_members(path: Path):
     """``(name, bytes)`` of each object member of an ``ar`` archive."""
-    data = path.read_bytes()
+    try:
+        if path.stat().st_size > MAX_AR_BYTES:
+            raise ValueError(f"{path.name} exceeds the ar archive size limit")
+        data = path.read_bytes()
+    except OSError as error:
+        raise ValueError(f"cannot read {path.name}: {error}") from error
     if data[:8] != b"!<arch>\n":
         raise ValueError(f"{path.name} is not an ar archive")
     pos = 8
+    member_count = 0
     while pos < len(data):
+        member_count += 1
+        if member_count > MAX_AR_MEMBERS:
+            raise ValueError(f"{path.name} exceeds the ar member limit")
         if len(data) - pos < 60:
             raise ValueError(f"{path.name} has a truncated ar header")
         header = data[pos:pos + 60]
@@ -132,7 +147,10 @@ def archive_members(path: Path):
                 raise ValueError(f"{path.name}:{name} has an invalid {field}")
             return int(text, base)
 
-        special = name in ("/", "//", "/SYM64/") or name.startswith("__.SYMDEF")
+        special = name in (
+            "/", "//", "/SYM64/", "__.SYMDEF", "__.SYMDEF SORTED",
+            "__.SYMDEF_64", "__.SYMDEF_64 SORTED",
+        )
         if not special:
             number(16, 28, 10, "timestamp")
             number(28, 34, 10, "uid")
@@ -187,14 +205,41 @@ def include_root(root: Path) -> Path:
     return found.parents[3]
 
 
+def extract_package(archive: Path, destination: Path) -> None:
+    """Extract a bounded, relative ZIP package."""
+    try:
+        compressed = archive.stat().st_size
+    except OSError as error:
+        raise ValueError(f"cannot stat {archive.name}: {error}") from error
+    if compressed > MAX_PACKAGE_COMPRESSED_BYTES:
+        raise ValueError(f"{archive.name} exceeds the compressed package size limit")
+    with zipfile.ZipFile(archive) as bundle:
+        entries = bundle.infolist()
+        if len(entries) > MAX_PACKAGE_ENTRIES:
+            raise ValueError(f"{archive.name} exceeds the package member limit")
+        uncompressed = 0
+        for entry in entries:
+            if entry.file_size > MAX_PACKAGE_MEMBER_BYTES:
+                raise ValueError(f"{archive.name}:{entry.filename} exceeds the member size limit")
+            uncompressed += entry.file_size
+            if uncompressed > MAX_PACKAGE_UNCOMPRESSED_BYTES:
+                raise ValueError(f"{archive.name} exceeds the uncompressed package size limit")
+            relative = PurePosixPath(entry.filename)
+            if relative.is_absolute() or ".." in relative.parts:
+                raise ValueError(f"{archive.name} contains an unsafe member path")
+        bundle.extractall(destination)
+
+
 def check(emcc: str, archive: Path, variant: str, consumer: str = CONSUMER,
           node: str = "node", include: Path | None = None,
           expected: tuple[str, ...] = EXPECTED_LIBS, backends: tuple[str, ...] = UNICODE_BACKENDS,
           whole_flags: tuple[str, ...] = WHOLE_ARCHIVE_FLAGS) -> list[str]:
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        with zipfile.ZipFile(archive) as bundle:
-            bundle.extractall(work / "pkg")
+        try:
+            extract_package(archive, work / "pkg")
+        except (OSError, ValueError, zipfile.BadZipFile) as error:
+            return [f"cannot extract {archive.name}: {error}"]
         libs = sorted((work / "pkg").rglob("lib*.a"))
         if not libs:
             return [f"{archive.name} ships no static libraries"]

@@ -74,6 +74,12 @@ def target_features(wasm: bytes) -> set[str]:
     return set()
 
 
+# Mirrors LIBS["wasm"] in build-skia.py; move_libs only warns about a missing one.
+EXPECTED_LIBS = ("libskia.a", "libskottie.a", "libjsonreader.a", "libskresources.a", "libskshaper.a",
+                 "libsksg.a", "libskparagraph.a", "libsvg.a", "libskunicode_core.a")
+UNICODE_BACKENDS = ("libskunicode_icu.a", "libskunicode_libgrapheme.a")
+
+
 def archive_members(path: Path):
     """``(name, bytes)`` of each object member of an ``ar`` archive."""
     data = path.read_bytes()
@@ -103,8 +109,10 @@ def simd_members(libs: list[Path], objdump: str) -> tuple[list[str], list[str]]:
                     tagged.append(label)
                 member = Path(tmp) / f"{index}.o"
                 member.write_bytes(body)
-                text = subprocess.run([objdump, "-d", str(member)], capture_output=True, text=True).stdout
-                if SIMD_INSTRUCTION.search(text):
+                result = subprocess.run([objdump, "-d", str(member)], capture_output=True, text=True)
+                if result.returncode:
+                    raise RuntimeError(f"cannot disassemble {label}: {result.stderr.strip()[-500:]}")
+                if SIMD_INSTRUCTION.search(result.stdout):
                     executing.append(label)
                 member.unlink()
     return tagged, executing
@@ -118,7 +126,8 @@ def include_root(root: Path) -> Path:
 
 
 def check(emcc: str, archive: Path, variant: str, consumer: str = CONSUMER,
-          node: str = "node", include: Path | None = None) -> list[str]:
+          node: str = "node", include: Path | None = None,
+          expected: tuple[str, ...] = EXPECTED_LIBS, backends: tuple[str, ...] = UNICODE_BACKENDS) -> list[str]:
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         with zipfile.ZipFile(archive) as bundle:
@@ -126,6 +135,12 @@ def check(emcc: str, archive: Path, variant: str, consumer: str = CONSUMER,
         libs = sorted((work / "pkg").rglob("lib*.a"))
         if not libs:
             return [f"{archive.name} ships no static libraries"]
+        shipped = {lib.name for lib in libs}
+        missing = [name for name in expected if name not in shipped]
+        if backends and not shipped.intersection(backends):
+            missing.append(" or ".join(backends))
+        if missing:
+            return [f"{archive.name} lacks {', '.join(missing)}"]
         (work / "consumer.cpp").write_text(consumer)
         # Skia's Wasm producer builds with is_trivial_abi; the consumer must
         # pass sk_sp by value the same way.
@@ -141,7 +156,10 @@ def check(emcc: str, archive: Path, variant: str, consumer: str = CONSUMER,
             return [f"the consumer linked against {archive.name} failed to run:\n{ran.stdout}{ran.stderr}"]
         objdump = subprocess.run([emcc, "-print-prog-name=llvm-objdump"], capture_output=True,
                                  text=True).stdout.strip().splitlines()[-1]
-        tagged, executing = simd_members(libs, objdump)
+        try:
+            tagged, executing = simd_members(libs, objdump)
+        except RuntimeError as error:
+            return [str(error)]
         if variant == "scalar" and (tagged or executing):
             return [f"{archive.name} is the scalar archive but {len(tagged)} member(s) are tagged simd128 and "
                     f"{len(executing)} contain SIMD instructions, for example {(tagged + executing)[:3]}"]

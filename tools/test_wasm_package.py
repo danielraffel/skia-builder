@@ -76,7 +76,8 @@ class LinkAndRunTests(unittest.TestCase):
 
     def check(self, archive, variant, consumer=PROBE_CONSUMER):
         with tempfile.TemporaryDirectory() as inc:
-            return tool.check(EMCC, archive, variant, consumer, NODE, Path(inc))
+            return tool.check(EMCC, archive, variant, consumer, NODE, Path(inc),
+                              expected=("libprobe.a",), backends=())
 
     def test_a_simd_tag_without_simd_instructions_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -107,6 +108,32 @@ class LinkAndRunTests(unittest.TestCase):
 
     def test_the_consumer_uses_skias_trivial_abi(self):
         self.assertIn("-DSK_TRIVIAL_ABI=[[clang::trivial_abi]]", Path(tool.__file__).read_text())
+
+    def test_an_archive_missing_an_expected_library_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as inc:
+            archive = self.package(Path(tmp), False)
+            problems = tool.check(EMCC, archive, "scalar", PROBE_CONSUMER, NODE, Path(inc))
+            self.assertTrue(problems and "lacks libskia.a" in problems[0], problems)
+            self.assertIn("libskunicode_icu.a or libskunicode_libgrapheme.a", problems[0])
+
+    def test_a_disassembly_failure_fails_the_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = self.package(Path(tmp), False)
+            fake = Path(tmp) / "objdump"
+            fake.write_text("#!/bin/sh\necho boom >&2\nexit 1\n")
+            fake.chmod(0o755)
+            with zipfile.ZipFile(archive) as bundle:
+                bundle.extractall(Path(tmp) / "x")
+            libs = sorted((Path(tmp) / "x").rglob("lib*.a"))
+            with self.assertRaisesRegex(RuntimeError, "cannot disassemble"):
+                tool.simd_members(libs, str(fake))
+
+    def test_the_expected_libraries_match_the_build(self):
+        build = (Path(tool.__file__).resolve().parent.parent / "build-skia.py").read_text()
+        wasm = build[build.index('    "wasm": [\n        "libskia.a"'):]
+        wasm = wasm[:wasm.index("],")]
+        for name in tool.EXPECTED_LIBS:
+            self.assertIn(f'"{name}"', wasm)
 
     def test_an_unresolved_symbol_fails_the_link(self):
         with tempfile.TemporaryDirectory() as tmp:

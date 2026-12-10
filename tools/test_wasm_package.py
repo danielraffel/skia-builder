@@ -77,7 +77,7 @@ class LinkAndRunTests(unittest.TestCase):
     def check(self, archive, variant, consumer=PROBE_CONSUMER):
         with tempfile.TemporaryDirectory() as inc:
             return tool.check(EMCC, archive, variant, consumer, NODE, Path(inc),
-                              expected=("libprobe.a",), backends=())
+                              expected=("libprobe.a",), backends=(), whole_flags=())
 
     def test_a_simd_tag_without_simd_instructions_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -134,6 +134,34 @@ class LinkAndRunTests(unittest.TestCase):
         wasm = wasm[:wasm.index("],")]
         for name in tool.EXPECTED_LIBS:
             self.assertIn(f'"{name}"', wasm)
+
+    def test_an_unresolved_reference_in_an_unused_member_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = self.package(root, False)
+            (root / "broken.cpp").write_text('extern "C" int missing_dep();\nextern "C" int uses_it() { return missing_dep(); }\n')
+            subprocess.run([EMCC, "-c", str(root / "broken.cpp"), "-o", str(root / "broken.o")],
+                           check=True, capture_output=True)
+            subprocess.run([EMCC.replace("emcc", "emar"), "rcs", str(root / "libbroken.a"), str(root / "broken.o")],
+                           check=True)
+            with zipfile.ZipFile(archive, "a") as bundle:
+                bundle.write(root / "libbroken.a", "wasm/lib/Release/libbroken.a")
+            problems = self.check(archive, "scalar")
+            self.assertTrue(problems and "force-linking every member" in problems[0], problems)
+
+    def test_a_bitcode_member_cannot_be_inspected_and_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "lto.cpp").write_text('extern "C" int probe() { return 7; }\n')
+            subprocess.run([EMCC, "-c", "-flto", "-msimd128", str(root / "lto.cpp"), "-o", str(root / "lto.o")],
+                           check=True, capture_output=True)
+            subprocess.run([EMCC.replace("emcc", "emar"), "rcs", str(root / "libprobe.a"), str(root / "lto.o")],
+                           check=True)
+            archive = root / "pkg.zip"
+            with zipfile.ZipFile(archive, "w") as bundle:
+                bundle.write(root / "libprobe.a", "wasm/lib/Release/libprobe.a")
+            problems = self.check(archive, "scalar")
+            self.assertTrue(problems and "not a WebAssembly object" in problems[0], problems)
 
     def test_an_unresolved_symbol_fails_the_link(self):
         with tempfile.TemporaryDirectory() as tmp:

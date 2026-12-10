@@ -77,6 +77,8 @@ def target_features(wasm: bytes) -> set[str]:
 # Mirrors LIBS["wasm"] in build-skia.py; move_libs only warns about a missing one.
 EXPECTED_LIBS = ("libskia.a", "libskottie.a", "libjsonreader.a", "libskresources.a", "libskshaper.a",
                  "libsksg.a", "libskparagraph.a", "libsvg.a", "libskunicode_core.a")
+# Skia's Wasm GPU build calls GL; CanvasKit links the same way.
+WHOLE_ARCHIVE_FLAGS = ("-lGL", "-sMAX_WEBGL_VERSION=2")
 UNICODE_BACKENDS = ("libskunicode_icu.a", "libskunicode_libgrapheme.a")
 
 
@@ -91,8 +93,12 @@ def archive_members(path: Path):
         size = int(data[pos + 48:pos + 58])
         body = data[pos + 60:pos + 60 + size]
         pos += 60 + size + (size & 1)
-        if body[:4] == b"\0asm":
-            yield name, body
+        if name in ("/", "//", "/SYM64/") or name.startswith("__.SYMDEF"):
+            continue  # the archive's symbol and long-name tables
+        if body[:4] != b"\0asm":
+            # LTO bitcode or anything else cannot be inspected for SIMD.
+            raise ValueError(f"{path.name}:{name} is not a WebAssembly object; cannot inspect it")
+        yield name, body
 
 
 SIMD_INSTRUCTION = re.compile(r"\b(?:v128|i8x16|i16x8|i32x4|i64x2|f32x4|f64x2)\.[a-z_0-9.]+")
@@ -127,7 +133,8 @@ def include_root(root: Path) -> Path:
 
 def check(emcc: str, archive: Path, variant: str, consumer: str = CONSUMER,
           node: str = "node", include: Path | None = None,
-          expected: tuple[str, ...] = EXPECTED_LIBS, backends: tuple[str, ...] = UNICODE_BACKENDS) -> list[str]:
+          expected: tuple[str, ...] = EXPECTED_LIBS, backends: tuple[str, ...] = UNICODE_BACKENDS,
+          whole_flags: tuple[str, ...] = WHOLE_ARCHIVE_FLAGS) -> list[str]:
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         with zipfile.ZipFile(archive) as bundle:
@@ -151,6 +158,16 @@ def check(emcc: str, archive: Path, variant: str, consumer: str = CONSUMER,
         built = subprocess.run(command, capture_output=True, text=True)
         if built.returncode:
             return [f"linking the consumer against {archive.name} failed:\n{built.stderr[-4000:]}"]
+        # The smoke link loads only what Skottie needs.  Force every shipped
+        # member into a second, link-only pass so an unresolved reference in
+        # an unused module (SVG, paragraph, ...) still fails the package.
+        whole = subprocess.run(
+            [emcc, "-std=c++17", "-O0", "-DSK_TRIVIAL_ABI=[[clang::trivial_abi]]", str(work / "consumer.cpp"),
+             f"-I{include or include_root(work / 'pkg')}", "-Wl,--whole-archive", *map(str, libs),
+             "-Wl,--no-whole-archive", "-Wl,--no-gc-sections", "-sERROR_ON_UNDEFINED_SYMBOLS=1", "-sALLOW_MEMORY_GROWTH=1",
+             *whole_flags, "-o", str(work / "whole.js")], capture_output=True, text=True)
+        if whole.returncode:
+            return [f"force-linking every member of {archive.name} failed:\n{whole.stderr[-4000:]}"]
         ran = subprocess.run([node, str(work / "consumer.js")], capture_output=True, text=True, timeout=120)
         if ran.returncode:
             return [f"the consumer linked against {archive.name} failed to run:\n{ran.stdout}{ran.stderr}"]
@@ -158,7 +175,7 @@ def check(emcc: str, archive: Path, variant: str, consumer: str = CONSUMER,
                                  text=True).stdout.strip().splitlines()[-1]
         try:
             tagged, executing = simd_members(libs, objdump)
-        except RuntimeError as error:
+        except (RuntimeError, ValueError) as error:
             return [str(error)]
         if variant == "scalar" and (tagged or executing):
             return [f"{archive.name} is the scalar archive but {len(tagged)} member(s) are tagged simd128 and "

@@ -20,6 +20,8 @@ on:
       - 'tools/check_release_coverage.py'
       - 'tools/skia_matrix.json'
       - 'tools/test_m160_configuration.py'
+      - 'tools/check_wasm_package.py'
+      - 'tools/require_wasm_archives.py'
       - 'build-skia.py'
       - 'tools/skia_release_lock.py'
       - 'tools/test_skia_release_lock.py'
@@ -106,6 +108,7 @@ jobs:
       # Catches the chrome/m150 regression: a lane built but never released.
       - run: python3 tools/check_release_coverage.py
       - run: python3 tools/test_m160_configuration.py
+      - run: python3 tools/test_wasm_package.py
       - run: python3 patches/test_apply_dawn_macos_msl_version.py
       - run: python3 patches/test_apply_dawn_ios_visionos.py
       - run: python3 patches/test_apply_dawn_windows_arm64_vector_stl.py

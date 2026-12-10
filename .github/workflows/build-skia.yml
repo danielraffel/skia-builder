@@ -517,6 +517,20 @@ jobs:
             zip -r "$ARCHIVE" "${PACKAGE_PATHS[@]}"
           fi
 
+      # Link and run the same Skottie consumer from the packaged archive with
+      # the Emscripten Skia pins, failing on any undefined symbol, and check
+      # the binary carries SIMD128 only for the SIMD archive.
+      - name: Link and run a Skottie consumer from the Wasm archive
+        if: steps.check.outputs.should_build == 'true' && matrix.platform == 'wasm' && !inputs.test_mode
+        shell: bash
+        run: |
+          set -euo pipefail
+          variant=scalar
+          if [ "${{ matrix.variant }}" = gpu-simd ]; then variant=simd; fi
+          emcc="build/src/skia/third_party/externals/emsdk/upstream/emscripten/emcc"
+          python3 tools/check_wasm_package.py --emcc "$emcc" \
+            --archive "${{ steps.archive.outputs.name }}.zip" --variant "$variant"
+
       - name: Check Linux archive links without BackupRefPtr
         if: steps.check.outputs.should_build == 'true' && matrix.platform == 'linux' && !inputs.test_mode
         shell: bash
@@ -841,7 +855,7 @@ jobs:
   # Linux x64 archive comes from its own job, which may be skipped (a Windows
   # dispatch builds no Linux), so this job waits for it without requiring it.
   attest-native:
-    needs: [build-skia, portable-linux-x64]
+    needs: [resolve-skia, build-skia, portable-linux-x64]
     if: ${{ !cancelled() && needs.build-skia.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.portable-linux-x64.result) }}
     runs-on: ubuntu-24.04
     permissions:
@@ -858,6 +872,8 @@ jobs:
         id: subjects
         env:
           TEST_MODE: ${{ inputs.test_mode }}
+          MILESTONE: ${{ needs.resolve-skia.outputs.milestone }}
+          PLATFORMS: ${{ inputs.platforms || 'all' }}
         run: |
           set -euo pipefail
           # download-artifact unpacks a lone matching artifact straight into
@@ -880,6 +896,18 @@ jobs:
             echo "::error::unrecognised cells/ layout; not attesting"
             ls -la cells
             exit 1
+          fi
+          # A full release of M160+ needs both Wasm archives; do not attest
+          # (and so never publish) a set that lacks one.
+          if [ "$PLATFORMS" = all ] && [ "$TEST_MODE" != "true" ]; then
+            required=(skia-build-wasm-wasm32-gpu-release)
+            if [ "$MILESTONE" -ge 160 ]; then required+=(skia-build-wasm-wasm32-gpu-simd-release); fi
+            for name in "${required[@]}"; do
+              if [ ! -f "cells/$name/$name.zip" ]; then
+                echo "::error::M$MILESTONE requires $name.zip, which this run did not build"
+                exit 1
+              fi
+            done
           fi
           : > subjects.sha256
           missing=0
@@ -1280,6 +1308,19 @@ jobs:
       - name: Smoke-check Windows archives
         if: ${{ !inputs.test_mode }}
         run: python3 src/tools/check_windows_archive.py ./skia-build-win-*/*.zip
+
+      # Never publish an M160+ release without both Wasm archives, each with an
+      # attestation bundle that names the archive's sha256.  Test-mode runs
+      # attest nothing, so they only require the archives.
+      - name: Require the Wasm archives and their attestations
+        env:
+          MILESTONE: ${{ needs.resolve-skia.outputs.milestone }}
+          TEST_MODE: ${{ inputs.test_mode }}
+        run: |
+          set -euo pipefail
+          attestation=()
+          if [ "$TEST_MODE" != "true" ]; then attestation=(--attestation skia-build-native-attestation); fi
+          python3 src/tools/require_wasm_archives.py --milestone "$MILESTONE" --archives . ${attestation[@]+"${attestation[@]}"}
 
       # Re-running a release for an existing tag must not change published
       # bytes that consumers pinned.  Identical assets are skipped, new assets

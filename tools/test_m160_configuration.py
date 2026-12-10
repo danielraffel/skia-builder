@@ -13,6 +13,9 @@ from unittest.mock import patch
 
 import yaml
 
+import require_wasm_archives
+from check_attestation_bundle import BUNDLE_RE, sha256_file
+
 from check_release_coverage import WORKFLOW, archive_name, find_release_files_block
 from test_attest_subjects import listing_script
 
@@ -143,6 +146,8 @@ class BuildConfigurationTests(unittest.TestCase):
                 self.assertEqual(Path(args[2]).name, f"wasm_Release_wasm32_{variant}")
                 self.assertEqual(script.get_lib_dir("wasm").parent.name, f"wasm-{variant}")
                 for gn_args in (args[3], script.generate_gn_args_summary("wasm32")):
+                    self.assertIn('target_cpu = "wasm"\n', gn_args.replace("        ", ""))
+                    self.assertNotIn("wasm32\"", gn_args)
                     self.assertEqual("skia_wasm_simd = true" in gn_args, variant == "gpu-simd")
                     self.assertIn("skia_use_webgl = true", gn_args)
 
@@ -192,12 +197,104 @@ class WorkflowConfigurationTests(unittest.TestCase):
                 (cell / f"{name}.zip").write_bytes(name.encode())
             subprocess.run(
                 ["bash", "-e", "-c", listing_script("attest-native")], check=True, cwd=work,
-                env={**os.environ, "TEST_MODE": "false", "GITHUB_OUTPUT": str(work / "output"),
+                env={**os.environ, "TEST_MODE": "false", "MILESTONE": "160", "PLATFORMS": "all",
+                     "GITHUB_OUTPUT": str(work / "output"),
                      "GITHUB_STEP_SUMMARY": str(work / "summary")}, capture_output=True,
             )
             self.assertEqual(set((work / "cells.txt").read_text().split()), {scalar, simd})
             subjects = (work / "subjects.sha256").read_text().splitlines()
             self.assertEqual({line.split()[1] for line in subjects}, {f"{scalar}.zip", f"{simd}.zip"})
+
+
+def write_bundle(directory, name, subjects):
+    import base64, hashlib
+    statement = {"subject": [{"name": n, "digest": {"sha256": d}} for n, d in subjects.items()]}
+    bundle = json.dumps({"dsseEnvelope": {
+        "payloadType": "application/vnd.in-toto+json", "signatures": [{"sig": "x"}],
+        "payload": base64.b64encode(json.dumps(statement).encode()).decode()}}).encode()
+    path = directory / f"{name}.provenance-attestation.sha256-{hashlib.sha256(bundle).hexdigest()}.sigstore.json"
+    path.write_bytes(bundle)
+    return path
+
+
+class WasmPublicationGateTests(unittest.TestCase):
+    NAMES = (require_wasm_archives.SCALAR, require_wasm_archives.SIMD)
+
+    def stage(self, root, names, bundles):
+        attestation = root / "att"
+        attestation.mkdir(exist_ok=True)
+        for name in names:
+            (root / name).mkdir()
+            (root / name / f"{name}.zip").write_bytes(name.encode())
+        for name in bundles:
+            digest = sha256_file(root / name / f"{name}.zip") if (root / name).exists() else "0" * 64
+            write_bundle(attestation, name, {f"{name}.zip": digest})
+        return attestation
+
+    def run_gate(self, milestone, root, attestation):
+        return require_wasm_archives.problems(milestone, root, attestation)
+
+    def test_m160_requires_both_archives_and_bundles(self):
+        for names, bundles, ok in (
+            (self.NAMES, self.NAMES, True),
+            (self.NAMES[:1], self.NAMES[:1], False),   # SIMD ZIP missing
+            (self.NAMES, self.NAMES[:1], False),       # SIMD bundle missing
+            (self.NAMES[1:], self.NAMES[1:], False),   # scalar ZIP missing
+        ):
+            with self.subTest(names=names, bundles=bundles), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                attestation = self.stage(root, names, bundles)
+                self.assertEqual(not self.run_gate(160, root, attestation), ok)
+
+    def test_a_bundle_for_other_bytes_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            attestation = self.stage(root, self.NAMES, self.NAMES[:1])
+            write_bundle(attestation, self.NAMES[1], {f"{self.NAMES[1]}.zip": "0" * 64})
+            self.assertTrue(any("does not attest" in p for p in self.run_gate(160, root, attestation)))
+
+    def test_older_milestones_accept_the_scalar_only_set(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            attestation = self.stage(root, self.NAMES[:1], self.NAMES[:1])
+            self.assertEqual(self.run_gate(158, root, attestation), [])
+            self.assertTrue(self.run_gate(160, root, attestation))
+
+    def test_workflow_gates_attest_and_release_on_the_wasm_set(self):
+        workflow = yaml.safe_load(WORKFLOW.read_text())
+        attest = workflow["jobs"]["attest-native"]
+        self.assertIn("resolve-skia", attest["needs"])
+        self.assertIn("M$MILESTONE requires", listing_script("attest-native"))
+        steps = workflow["jobs"]["create-release"]["steps"]
+        gate = next(i for i, s in enumerate(steps) if "require_wasm_archives.py" in s.get("run", ""))
+        publish = next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("softprops/"))
+        guard = next(i for i, s in enumerate(steps) if s.get("name") == "Guard published assets")
+        self.assertLess(gate, guard)
+        self.assertLess(gate, publish)
+
+    def test_each_wasm_build_links_and_runs_a_skottie_consumer_before_upload(self):
+        workflow = yaml.safe_load(WORKFLOW.read_text())
+        steps = workflow["jobs"]["build-skia"]["steps"]
+        names = [s.get("name") for s in steps]
+        check = steps[names.index("Link and run a Skottie consumer from the Wasm archive")]
+        self.assertIn("check_wasm_package.py", check["run"])
+        self.assertIn("matrix.platform == 'wasm'", check["if"])
+        self.assertLess(names.index("Package binaries"), steps.index(check))
+        self.assertLess(steps.index(check), names.index("Upload artifact"))
+
+    def test_attest_listing_refuses_a_missing_simd_archive_at_m160(self):
+        for milestone, platforms, ok in (("160", "all", False), ("158", "all", True), ("160", "wasm", True)):
+            with self.subTest(milestone=milestone, platforms=platforms), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                cell = work / "cells" / self.NAMES[0]
+                cell.mkdir(parents=True)
+                (cell / f"{self.NAMES[0]}.zip").write_bytes(b"x")
+                result = subprocess.run(
+                    ["bash", "-e", "-c", listing_script("attest-native")], cwd=work, capture_output=True,
+                    env={**os.environ, "TEST_MODE": "false", "MILESTONE": milestone, "PLATFORMS": platforms,
+                         "GITHUB_OUTPUT": str(work / "output"), "GITHUB_STEP_SUMMARY": str(work / "summary")},
+                )
+                self.assertEqual(result.returncode == 0, ok, result.stderr)
 
 
 if __name__ == "__main__":

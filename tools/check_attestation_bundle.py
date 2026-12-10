@@ -83,7 +83,7 @@ def main(argv: list[str] | None = None) -> int:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("bundle", type=Path)
     parser.add_argument("archive", type=Path)
-    parser.add_argument("records", type=Path, nargs="+", help="the provenance records published beside it")
+    parser.add_argument("records", type=Path, nargs="*", help="the provenance records published beside it (none for Wasm)")
     args = parser.parse_args(argv)
     problems = problems_for(args.bundle, args.archive, args.records)
     for problem in problems:

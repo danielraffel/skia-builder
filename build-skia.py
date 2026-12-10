@@ -1432,6 +1432,8 @@ class SkiaBuildScript:
         if self.variant == "gpu-simd":
             gn_args += "skia_wasm_simd = true\n"
         target_cpu = ANDROID_ABI_CPU[arch] if self.platform == "android" else arch
+        if self.platform == "wasm":
+            target_cpu = "wasm"  # the GN invocation uses wasm, not the wasm32 arch name
         if self.platform == "win":
             # ARM64EC uses GN's ARM64 source/toolchain selection.  The EC ABI
             # is selected by the explicit compiler/linker flags below and the

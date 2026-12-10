@@ -112,6 +112,14 @@ class ArchiveParserTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "not a WebAssembly object"):
                 list(tool.archive_members(control_path))
 
+            non_ascii = bytearray(header)
+            non_ascii[:16] = b"\xff.o/".ljust(16, b" ")
+            non_ascii[48:58] = b"0".ljust(10, b" ")
+            non_ascii_path = Path(tmp) / "non-ascii.a"
+            non_ascii_path.write_bytes(b"!<arch>\n" + non_ascii)
+            with self.assertRaisesRegex(ValueError, "non-ASCII member name"):
+                list(tool.archive_members(non_ascii_path))
+
             truncated = Path(tmp) / "truncated.a"
             truncated.write_bytes(b"!<arch>\n" + header + b"abc")
             with self.assertRaisesRegex(ValueError, "truncated member"):

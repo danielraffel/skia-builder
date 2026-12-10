@@ -152,7 +152,10 @@ def archive_members(path: Path):
         header = data[pos:pos + 60]
         if header[58:60] != b"`\n":
             raise ValueError(f"{path.name} has an invalid ar header trailer")
-        name = header[:16].decode("ascii", "replace").rstrip(" ")
+        try:
+            name = header[:16].decode("ascii").rstrip(" ")
+        except UnicodeDecodeError as error:
+            raise ValueError(f"{path.name} has a non-ASCII member name") from error
         def number(start: int, end: int, base: int, field: str) -> int:
             try:
                 text = header[start:end].decode("ascii").strip(" ")

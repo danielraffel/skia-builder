@@ -145,10 +145,9 @@ LIBS = {
         "skparagraph.lib", "svg.lib", "skunicode_core.lib",
         "skunicode_libgrapheme.lib" if USE_LIBGRAPHEME else "skunicode_icu.lib"
     ],
-    # WASM omits skottie (skia_enable_skottie = false in PLATFORM_GN_ARGS),
-    # so jsonreader / skresources are intentionally absent here.
     "wasm": [
-        "libskia.a", "libskottie.a", "libskshaper.a", "libsksg.a",
+        "libskia.a", "libskottie.a", "libjsonreader.a", "libskresources.a",
+        "libskshaper.a", "libsksg.a",
         "libskparagraph.a", "libsvg.a", "libskunicode_core.a",
         "libskunicode_libgrapheme.a" if USE_LIBGRAPHEME else "libskunicode_icu.a"
     ],
@@ -632,9 +631,6 @@ class SkiaBuildScript:
                 subprocess.run([str(bootstrap)], check=True)
 
     def configure_skia(self):
-        if self.variant == "cpu":
-            return
-
         version = SKIA_SRC_DIR / "include/core/SkMilestone.h"
         match = re.search(r"^#define SK_MILESTONE ([0-9]+)$", version.read_text(), re.MULTILINE)
         if not match:
@@ -644,16 +640,19 @@ class SkiaBuildScript:
                 raise SystemExit("The gpu-simd variant requires Skia M160 or later")
             return
 
-        # Package this same header so consumers see the API Skia compiled.
+        # Standalone GN enables packed YUV for CPU and GPU. Export the same API
+        # in the shared headers and preserve GN's compiler definition.
         config = SKIA_SRC_DIR / "include/config/SkUserConfig.h"
         source = config.read_text()
-        define = "#define SK_ENABLE_YUVA_PACKED_422"
+        macro = "SK_ENABLE_YUVA_PACKED_422"
+        define = f"#define {macro}"
         if re.search(rf"^{define}\b", source, re.MULTILINE):
             return
         guard = "#define SkUserConfig_DEFINED\n"
         if source.count(guard) != 1:
             raise SystemExit(f"Cannot locate the include guard in {config}")
-        config.write_text(source.replace(guard, f"{guard}{define}\n", 1))
+        block = f"#ifndef {macro}\n{define} 1\n#endif\n"
+        config.write_text(source.replace(guard, guard + block, 1))
 
     def sync_deps(self):
         os.chdir(SKIA_SRC_DIR)

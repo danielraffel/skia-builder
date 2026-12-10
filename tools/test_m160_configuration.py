@@ -22,12 +22,12 @@ spec.loader.exec_module(build_skia)
 
 
 class BuildConfigurationTests(unittest.TestCase):
-    def test_gpu_builds_package_the_same_packed_422_config_used_to_compile(self):
+    def test_builds_package_the_same_packed_422_config_used_to_compile(self):
         cases = [
             ("mac", "gpu", 160), ("ios", "gpu", 160), ("visionos", "gpu", 160),
             ("win", "gpu", 160), ("linux", "gpu", 160), ("android", "gpu", 160),
             ("wasm", "gpu", 160), ("wasm", "gpu-simd", 160),
-            ("mac", "gpu", 158), ("linux", "cpu", 160),
+            ("mac", "gpu", 158), ("linux", "cpu", 158), ("linux", "cpu", 160),
         ]
         for platform, variant, milestone in cases:
             with self.subTest(platform=platform, variant=variant, milestone=milestone), tempfile.TemporaryDirectory() as tmp:
@@ -47,7 +47,7 @@ class BuildConfigurationTests(unittest.TestCase):
                 def check_compile_config(arch):
                     self.assertEqual(
                         "#define SK_ENABLE_YUVA_PACKED_422" in header.read_text(),
-                        milestone == 160 and variant != "cpu",
+                        milestone == 160,
                     )
 
                 def no_op(*args):
@@ -68,11 +68,65 @@ class BuildConfigurationTests(unittest.TestCase):
                     script.configure_skia()
                 built = header.read_text()
                 self.assertEqual((root / "package/include/include/config/SkUserConfig.h").read_text(), built)
-                if milestone == 160 and variant != "cpu":
-                    self.assertEqual(built.count("#define SK_ENABLE_YUVA_PACKED_422"), 1)
-                    self.assertLess(built.index("#define SK_ENABLE_YUVA_PACKED_422"), built.index("#endif"))
+                if milestone == 160:
+                    macro = "SK_ENABLE_YUVA_PACKED_422"
+                    self.assertEqual(built, original.replace(
+                        "#define SkUserConfig_DEFINED\n",
+                        f"#define SkUserConfig_DEFINED\n#ifndef {macro}\n#define {macro} 1\n#endif\n",
+                    ))
                 else:
                     self.assertEqual(built, original)
+
+    def test_cpu_build_preserves_gpu_packed_422_in_shared_headers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            include = root / "source/include"
+            (include / "core").mkdir(parents=True)
+            (include / "core/SkMilestone.h").write_text("#define SK_MILESTONE 160\n")
+            (include / "config").mkdir()
+            header = include / "config/SkUserConfig.h"
+            original = "#ifndef SkUserConfig_DEFINED\n#define SkUserConfig_DEFINED\n#endif\n"
+            dest = root / "build/include"
+            packaged = dest / "include/config/SkUserConfig.h"
+            with patch.object(build_skia, "SKIA_SRC_DIR", root / "source"):
+                script = build_skia.SkiaBuildScript()
+                for variant in ("gpu", "cpu"):
+                    header.write_text(original)
+                    script.variant = variant
+                    script.configure_skia()
+                    script.package_headers(dest)
+                    if variant == "gpu":
+                        gpu_header = packaged.read_bytes()
+                    else:
+                        self.assertEqual(packaged.read_bytes(), gpu_header)
+            self.assertIn(b"#define SK_ENABLE_YUVA_PACKED_422", gpu_header)
+
+    def test_wasm_variants_build_and_package_skottie_dependencies(self):
+        for variant in ("gpu", "gpu-simd"):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                script = build_skia.SkiaBuildScript()
+                with patch.object(sys, "argv", ["build-skia.py", "wasm", "-variant", variant]):
+                    script.parse_arguments()
+                targets = ("libskottie.wasm.a", "libjsonreader.wasm.a", "libskresources.wasm.a")
+                with (patch.object(build_skia, "BASE_DIR", root / "build"),
+                      patch.object(build_skia, "TMP_DIR", root / "tmp")):
+                    with patch.object(build_skia.subprocess, "run") as run:
+                        script.build_skia("wasm32")
+                    args = run.call_args.args[0]
+                    with self.subTest(check="ninja targets"):
+                        for name in targets:
+                            self.assertIn(name, args[3:])
+                    output_dir = Path(args[2])
+                    output_dir.mkdir(parents=True)
+                    for name in targets:
+                        (output_dir / name).write_text(name)
+                    script.move_libs("wasm32")
+                    with self.subTest(check="packaged archives"):
+                        for name in targets:
+                            archive = script.get_lib_dir("wasm") / "Release" / name.replace(".wasm.a", ".a")
+                            self.assertTrue(archive.is_file(), name)
+                            self.assertEqual(archive.read_text(), name)
 
     def test_simd_is_wasm_only_and_uses_a_separate_gn_and_package_path(self):
         script = build_skia.SkiaBuildScript()

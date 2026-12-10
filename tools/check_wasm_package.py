@@ -40,13 +40,16 @@ int main() {
 
 def leb128(data: bytes, pos: int) -> tuple[int, int]:
     result = shift = 0
-    while True:
+    for _ in range(10):
+        if pos >= len(data):
+            raise ValueError("truncated LEB128 value")
         byte = data[pos]
         pos += 1
         result |= (byte & 0x7F) << shift
         if not byte & 0x80:
             return result, pos
         shift += 7
+    raise ValueError("LEB128 value is too large")
 
 
 def target_features(wasm: bytes) -> set[str]:
@@ -58,18 +61,30 @@ def target_features(wasm: bytes) -> set[str]:
         section, pos = wasm[pos], pos + 1
         size, pos = leb128(wasm, pos)
         end = pos + size
+        if end > len(wasm):
+            raise ValueError("truncated WebAssembly section")
         if section == 0:
             length, body = leb128(wasm, pos)
+            if body + length > end:
+                raise ValueError("truncated WebAssembly custom section name")
             if wasm[body:body + length] == b"target_features":
                 body += length
                 count, body = leb128(wasm, body)
                 features = set()
                 for _ in range(count):
+                    if body >= end:
+                        raise ValueError("truncated WebAssembly target feature")
                     prefix, body = wasm[body], body + 1
                     length, body = leb128(wasm, body)
+                    if body + length > end:
+                        raise ValueError("truncated WebAssembly target feature name")
+                    if prefix not in (ord("+"), ord("-")):
+                        raise ValueError("invalid WebAssembly target feature prefix")
                     if chr(prefix) == "+":
                         features.add(wasm[body:body + length].decode())
                     body += length
+                if body != end:
+                    raise ValueError("trailing WebAssembly target feature data")
                 return features
         pos = end
     return set()

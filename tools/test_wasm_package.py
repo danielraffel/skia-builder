@@ -49,6 +49,13 @@ class FeatureParserTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             tool.target_features(b"not wasm")
 
+    def test_rejects_truncated_target_features(self):
+        name = b"target_features"
+        payload = bytes([len(name)]) + name + b"\x01"
+        wasm = b"\0asm\1\0\0\0\0" + bytes([len(payload)]) + payload
+        with self.assertRaisesRegex(ValueError, "truncated WebAssembly target feature"):
+            tool.target_features(wasm)
+
 
 class ArchiveParserTests(unittest.TestCase):
     def test_rejects_trailing_bytes_and_truncated_members(self):

@@ -19,6 +19,10 @@ on:
       - 'patches/test_apply_dawn_windows_arm64_vector_stl.py'
       - 'tools/check_release_coverage.py'
       - 'tools/skia_matrix.json'
+      - 'tools/test_m160_configuration.py'
+      - 'tools/check_wasm_package.py'
+      - 'tools/require_wasm_archives.py'
+      - 'build-skia.py'
       - 'tools/skia_release_lock.py'
       - 'tools/test_skia_release_lock.py'
       - 'tools/matched_v8_link.py'
@@ -103,6 +107,21 @@ jobs:
       # Every active build-matrix lane must be uploaded by create-release.
       # Catches the chrome/m150 regression: a lane built but never released.
       - run: python3 tools/check_release_coverage.py
+      - run: python3 tools/test_m160_configuration.py
+      # The link-and-run cases need a real Emscripten; they must run here,
+      # never skip.  emsdk is pinned to the 4.0.9 commit.
+      - name: Test the Wasm package check against a real Emscripten
+        env:
+          WASM_TESTS_REQUIRE_EMCC: '1'
+        run: |
+          set -euo pipefail
+          git init -q "$RUNNER_TEMP/emsdk"
+          git -C "$RUNNER_TEMP/emsdk" fetch -q --depth 1 https://github.com/emscripten-core/emsdk 3bcf1dcd01f040f370e10fe673a092d9ed79ebb5
+          git -C "$RUNNER_TEMP/emsdk" checkout -q FETCH_HEAD
+          "$RUNNER_TEMP/emsdk/emsdk" install 4.0.9
+          "$RUNNER_TEMP/emsdk/emsdk" activate 4.0.9
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          python3 tools/test_wasm_package.py
       - run: python3 patches/test_apply_dawn_macos_msl_version.py
       - run: python3 patches/test_apply_dawn_ios_visionos.py
       - run: python3 patches/test_apply_dawn_windows_arm64_vector_stl.py

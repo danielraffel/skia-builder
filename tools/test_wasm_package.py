@@ -8,6 +8,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 import check_wasm_package as tool
 
@@ -41,6 +42,20 @@ class FeatureParserTests(unittest.TestCase):
     def test_rejects_other_files(self):
         with self.assertRaises(ValueError):
             tool.target_features(b"not wasm")
+
+
+class ObjdumpResolverTests(unittest.TestCase):
+    def test_empty_emcc_output_uses_emsdk_objdump(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            emsdk = root / "emsdk"
+            objdump = emsdk / "upstream" / "bin" / "llvm-objdump"
+            objdump.parent.mkdir(parents=True)
+            objdump.write_text("#!/bin/sh\n")
+            objdump.chmod(0o755)
+            with mock.patch.dict(os.environ, {"EMSDK": str(emsdk)}), \
+                    mock.patch.object(tool.subprocess, "run", return_value=mock.Mock(stdout="")):
+                self.assertEqual(tool.resolve_objdump(str(root / "emcc")), str(objdump))
 
 
 class ToolchainPresentTests(unittest.TestCase):

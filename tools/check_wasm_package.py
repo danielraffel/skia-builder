@@ -13,7 +13,9 @@ instruction.
 from __future__ import annotations
 
 import argparse
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -104,6 +106,37 @@ def archive_members(path: Path):
 SIMD_INSTRUCTION = re.compile(r"\b(?:v128|i8x16|i16x8|i32x4|i64x2|f32x4|f64x2)\.[a-z_0-9.]+")
 
 
+def resolve_objdump(emcc: str) -> str:
+    """Find the llvm-objdump shipped with or available beside Emscripten."""
+    try:
+        result = subprocess.run([emcc, "-print-prog-name=llvm-objdump"], capture_output=True,
+                                text=True, check=False)
+    except OSError:
+        result = None
+    if result is not None:
+        printed = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        if printed:
+            candidate = printed[-1]
+            if Path(candidate).is_file() and os.access(candidate, os.X_OK):
+                return candidate
+            found = shutil.which(candidate)
+            if found:
+                return found
+
+    candidates = []
+    emsdk = os.environ.get("EMSDK")
+    if emsdk:
+        candidates.append(Path(emsdk) / "upstream" / "bin" / "llvm-objdump")
+    candidates.append(Path(emcc).resolve().parent.parent / "bin" / "llvm-objdump")
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    found = shutil.which("llvm-objdump")
+    if found:
+        return found
+    raise RuntimeError(f"cannot find llvm-objdump for {emcc}")
+
+
 def simd_members(libs: list[Path], objdump: str) -> tuple[list[str], list[str]]:
     """Object members (linked or not) tagged simd128, and those with SIMD instructions."""
     tagged, executing = [], []
@@ -171,9 +204,8 @@ def check(emcc: str, archive: Path, variant: str, consumer: str = CONSUMER,
         ran = subprocess.run([node, str(work / "consumer.js")], capture_output=True, text=True, timeout=120)
         if ran.returncode:
             return [f"the consumer linked against {archive.name} failed to run:\n{ran.stdout}{ran.stderr}"]
-        objdump = subprocess.run([emcc, "-print-prog-name=llvm-objdump"], capture_output=True,
-                                 text=True).stdout.strip().splitlines()[-1]
         try:
+            objdump = resolve_objdump(emcc)
             tagged, executing = simd_members(libs, objdump)
         except (RuntimeError, ValueError) as error:
             return [str(error)]

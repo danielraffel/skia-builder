@@ -187,30 +187,18 @@ class ToolchainPresentTests(unittest.TestCase):
         self.assertTrue(EMCC and NODE, "emcc and node are required for the link-and-run tests")
 
 
-class ObjdumpDiscoveryTests(unittest.TestCase):
-    def test_uses_the_programs_directory_from_emcc(self):
+class ObjdumpResolverTests(unittest.TestCase):
+    def test_empty_emcc_output_uses_emsdk_objdump(self):
         with tempfile.TemporaryDirectory() as tmp:
-            objdump = Path(tmp) / "llvm-objdump"
-            objdump.write_text("#!/bin/sh\nexit 0\n")
+            root = Path(tmp)
+            emsdk = root / "emsdk"
+            objdump = emsdk / "upstream" / "bin" / "llvm-objdump"
+            objdump.parent.mkdir(parents=True)
+            objdump.write_text("#!/bin/sh\n")
             objdump.chmod(0o755)
-            result = subprocess.CompletedProcess([], 0, f"programs: ={tmp}\nlibraries: =/sysroot\n", "")
-            with mock.patch.object(tool.subprocess, "run", return_value=result):
-                self.assertEqual(tool.llvm_objdump("emcc"), str(objdump))
-
-    def test_rejects_missing_or_ambiguous_programs_directory(self):
-        for output in ("", "programs: =\n", "programs: =relative\n",
-                       "programs: =/one\nprograms: =/two\n"):
-            with self.subTest(output=output):
-                result = subprocess.CompletedProcess([], 0, output, "")
-                with mock.patch.object(tool.subprocess, "run", return_value=result):
-                    with self.assertRaises(RuntimeError):
-                        tool.llvm_objdump("emcc")
-
-    def test_rejects_failed_search_dirs_query(self):
-        result = subprocess.CompletedProcess([], 1, "", "no input files")
-        with mock.patch.object(tool.subprocess, "run", return_value=result):
-            with self.assertRaisesRegex(RuntimeError, "search-dirs query failed"):
-                tool.llvm_objdump("emcc")
+            with mock.patch.dict(os.environ, {"EMSDK": str(emsdk)}), \
+                    mock.patch.object(tool.subprocess, "run", return_value=mock.Mock(stdout="")):
+                self.assertEqual(tool.resolve_objdump(str(root / "emcc")), str(objdump))
 
 
 @unittest.skipUnless(EMCC and NODE, "needs emcc and node")

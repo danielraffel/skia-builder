@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -105,30 +106,34 @@ MAX_AR_BYTES = 256 * 1024 * 1024
 MAX_AR_MEMBERS = 100_000
 
 
-def llvm_objdump(emcc: str) -> str:
-    """Resolve the objdump shipped with the Emscripten toolchain."""
+def resolve_objdump(emcc: str) -> str:
+    """Find the llvm-objdump shipped with or available beside Emscripten."""
     try:
-        result = subprocess.run([emcc, "-print-search-dirs"], capture_output=True, text=True)
-    except OSError as error:
-        raise RuntimeError(f"cannot query Emscripten search dirs: {error}") from error
-    if result.returncode:
-        raise RuntimeError(f"Emscripten search-dirs query failed: {result.stderr.strip()[-500:]}")
-    entries = []
-    for line in result.stdout.splitlines():
-        key, separator, value = line.partition("=")
-        if key.strip() == "programs:" and separator:
-            entries.append(value)
-    if len(entries) != 1 or not entries[0]:
-        raise RuntimeError("Emscripten search dirs have no unique programs path")
-    for item in entries[0].split(os.pathsep):
-        root = Path(item)
-        if not item or not root.is_absolute():
-            raise RuntimeError("Emscripten programs path must contain absolute directories")
-        for name in ("llvm-objdump", "llvm-objdump.exe"):
-            candidate = root / name
-            if candidate.is_file() and os.access(candidate, os.X_OK):
-                return str(candidate)
-    raise RuntimeError("Emscripten search dirs contain no executable llvm-objdump")
+        result = subprocess.run([emcc, "-print-prog-name=llvm-objdump"], capture_output=True,
+                                text=True, check=False)
+    except OSError:
+        result = None
+    if result is not None:
+        printed = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        if printed:
+            candidate = printed[-1]
+            if Path(candidate).is_file() and os.access(candidate, os.X_OK):
+                return candidate
+            found = shutil.which(candidate)
+            if found:
+                return found
+    candidates = []
+    emsdk = os.environ.get("EMSDK")
+    if emsdk:
+        candidates.append(Path(emsdk) / "upstream" / "bin" / "llvm-objdump")
+    candidates.append(Path(emcc).resolve().parent.parent / "bin" / "llvm-objdump")
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    found = shutil.which("llvm-objdump")
+    if found:
+        return found
+    raise RuntimeError(f"cannot find llvm-objdump for {emcc}")
 
 
 def archive_members(path: Path):
@@ -291,7 +296,7 @@ def check(emcc: str, archive: Path, variant: str, consumer: str = CONSUMER,
         if ran.returncode:
             return [f"the consumer linked against {archive.name} failed to run:\n{ran.stdout}{ran.stderr}"]
         try:
-            objdump = llvm_objdump(emcc)
+            objdump = resolve_objdump(emcc)
             tagged, executing = simd_members(libs, objdump)
         except (RuntimeError, ValueError) as error:
             return [str(error)]

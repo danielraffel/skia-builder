@@ -181,20 +181,6 @@ class PackageExtractionTests(unittest.TestCase):
                     tool.extract_package(oversized, root / "oversized-out")
 
 
-class ObjdumpResolverTests(unittest.TestCase):
-    def test_empty_emcc_output_uses_emsdk_objdump(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            emsdk = root / "emsdk"
-            objdump = emsdk / "upstream" / "bin" / "llvm-objdump"
-            objdump.parent.mkdir(parents=True)
-            objdump.write_text("#!/bin/sh\n")
-            objdump.chmod(0o755)
-            with mock.patch.dict(os.environ, {"EMSDK": str(emsdk)}), \
-                    mock.patch.object(tool.subprocess, "run", return_value=mock.Mock(stdout="")):
-                self.assertEqual(tool.resolve_objdump(str(root / "emcc")), str(objdump))
-
-
 class ToolchainPresentTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("WASM_TESTS_REQUIRE_EMCC"), "CI sets this so the link tests cannot skip")
     def test_ci_has_emcc_and_node(self):

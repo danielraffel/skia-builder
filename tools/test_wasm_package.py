@@ -24,6 +24,12 @@ MISSING_CONSUMER = '''
 extern "C" int not_in_any_archive();
 int main() { return not_in_any_archive(); }
 '''
+CXX20_CONSUMER = '''
+template<class T> concept Integral = requires(T value) { value + 1; };
+static_assert(Integral<int>);
+extern "C" int probe();
+int main() { return probe() == 7 ? 0 : 1; }
+'''
 
 
 def wasm_with_features(*features: str) -> bytes:
@@ -39,9 +45,146 @@ class FeatureParserTests(unittest.TestCase):
         self.assertEqual(tool.target_features(wasm_with_features("simd128", "sign-ext")), {"simd128", "sign-ext"})
         self.assertEqual(tool.target_features(b"\0asm\1\0\0\0"), set())
 
+    def test_collects_features_from_each_target_features_section(self):
+        name = b"target_features"
+        empty = bytes([len(name)]) + name + b"\0"
+        simd = bytes([len(name)]) + name + b"\1+\7simd128"
+        wasm = b"\0asm\1\0\0\0" + bytes([0, len(empty)]) + empty
+        wasm += bytes([0, len(simd)]) + simd
+        self.assertEqual(tool.target_features(wasm), {"simd128"})
+
     def test_rejects_other_files(self):
         with self.assertRaises(ValueError):
             tool.target_features(b"not wasm")
+
+    def test_rejects_truncated_target_features(self):
+        name = b"target_features"
+        payload = bytes([len(name)]) + name + b"\x01"
+        wasm = b"\0asm\1\0\0\0\0" + bytes([len(payload)]) + payload
+        with self.assertRaisesRegex(ValueError, "truncated WebAssembly target feature"):
+            tool.target_features(wasm)
+
+
+class ArchiveParserTests(unittest.TestCase):
+    def test_rejects_trailing_bytes_and_truncated_members(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trailing = Path(tmp) / "trailing.a"
+            trailing.write_bytes(b"!<arch>\ntrailing")
+            with self.assertRaisesRegex(ValueError, "truncated ar header"):
+                list(tool.archive_members(trailing))
+
+            header = bytearray(
+                b"member.o/".ljust(16, b" ")
+                + b"0".ljust(12, b" ")
+                + b"0".ljust(6, b" ")
+                + b"0".ljust(6, b" ")
+                + b"100644".ljust(8, b" ")
+                + b"10".ljust(10, b" ")
+                + b"`\n"
+            )
+            special = bytearray(b"//".ljust(16, b" ") + b" " * 32 + b"0".ljust(10, b" ") + b"`\n")
+            special_path = Path(tmp) / "special.a"
+            special_path.write_bytes(b"!<arch>\n" + special)
+            self.assertEqual(list(tool.archive_members(special_path)), [])
+
+            disguised = bytearray(special)
+            disguised[:16] = b"__.SYMDEFevil".ljust(16, b" ")
+            disguised[16:48] = header[16:48]
+            disguised[48:58] = b"0".ljust(10, b" ")
+            disguised_path = Path(tmp) / "disguised.a"
+            disguised_path.write_bytes(b"!<arch>\n" + disguised)
+            with self.assertRaisesRegex(ValueError, "not a WebAssembly object"):
+                list(tool.archive_members(disguised_path))
+
+            leading = bytearray(header)
+            leading[:16] = b" /".ljust(16, b" ")
+            leading[48:58] = b"0".ljust(10, b" ")
+            leading_path = Path(tmp) / "leading.a"
+            leading_path.write_bytes(b"!<arch>\n" + leading)
+            with self.assertRaisesRegex(ValueError, "not a WebAssembly object"):
+                list(tool.archive_members(leading_path))
+
+            control = bytearray(header)
+            control[:16] = b"/\t".ljust(16, b" ")
+            control[48:58] = b"0".ljust(10, b" ")
+            control_path = Path(tmp) / "control.a"
+            control_path.write_bytes(b"!<arch>\n" + control)
+            with self.assertRaisesRegex(ValueError, "not a WebAssembly object"):
+                list(tool.archive_members(control_path))
+
+            non_ascii = bytearray(header)
+            non_ascii[:16] = b"\xff.o/".ljust(16, b" ")
+            non_ascii[48:58] = b"0".ljust(10, b" ")
+            non_ascii_path = Path(tmp) / "non-ascii.a"
+            non_ascii_path.write_bytes(b"!<arch>\n" + non_ascii)
+            with self.assertRaisesRegex(ValueError, "non-ASCII member name"):
+                list(tool.archive_members(non_ascii_path))
+
+            truncated = Path(tmp) / "truncated.a"
+            truncated.write_bytes(b"!<arch>\n" + header + b"abc")
+            with self.assertRaisesRegex(ValueError, "truncated member"):
+                list(tool.archive_members(truncated))
+
+            bad_trailer = Path(tmp) / "bad-trailer.a"
+            bad_header = bytearray(header)
+            bad_header[58:60] = b"xx"
+            bad_trailer.write_bytes(b"!<arch>\n" + bad_header)
+            with self.assertRaisesRegex(ValueError, "invalid ar header trailer"):
+                list(tool.archive_members(bad_trailer))
+
+            bad_size = Path(tmp) / "bad-size.a"
+            bad_header = bytearray(header)
+            bad_header[48:58] = b"bad       "
+            bad_size.write_bytes(b"!<arch>\n" + bad_header)
+            with self.assertRaisesRegex(ValueError, "invalid member size"):
+                list(tool.archive_members(bad_size))
+
+            for start, end, value, message in (
+                (16, 28, b"-1", "invalid timestamp"),
+                (16, 28, b"\t0", "invalid timestamp"),
+                (28, 34, b"x", "invalid uid"),
+                (34, 40, b"x", "invalid gid"),
+                (40, 48, b"9", "invalid mode"),
+            ):
+                with self.subTest(message=message):
+                    bad_field = bytearray(header)
+                    bad_field[start:end] = value.ljust(end - start, b" ")
+                    candidate = Path(tmp) / (message.replace(" ", "-") + ".a")
+                    candidate.write_bytes(b"!<arch>\n" + bad_field)
+                    with self.assertRaisesRegex(ValueError, message):
+                        list(tool.archive_members(candidate))
+
+            bad_padding = Path(tmp) / "bad-padding.a"
+            bad_field = bytearray(header)
+            bad_field[48:58] = b"1".ljust(10, b" ")
+            bad_padding.write_bytes(b"!<arch>\n" + bad_field + b"x!")
+            with self.assertRaisesRegex(ValueError, "invalid padding byte"):
+                list(tool.archive_members(bad_padding))
+
+
+class PackageExtractionTests(unittest.TestCase):
+    def test_rejects_unsafe_and_oversized_packages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            unsafe = root / "unsafe.zip"
+            with zipfile.ZipFile(unsafe, "w") as bundle:
+                bundle.writestr("../escape", "x")
+            with self.assertRaisesRegex(ValueError, "unsafe member path"):
+                tool.extract_package(unsafe, root / "unsafe-out")
+
+            oversized = root / "oversized.zip"
+            with zipfile.ZipFile(oversized, "w") as bundle:
+                bundle.writestr("one", "x")
+                bundle.writestr("two", "x")
+            with mock.patch.object(tool, "MAX_PACKAGE_ENTRIES", 1):
+                with self.assertRaisesRegex(ValueError, "package member limit"):
+                    tool.extract_package(oversized, root / "oversized-out")
+
+
+class ToolchainPresentTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("WASM_TESTS_REQUIRE_EMCC"), "CI sets this so the link tests cannot skip")
+    def test_ci_has_emcc_and_node(self):
+        self.assertTrue(EMCC and NODE, "emcc and node are required for the link-and-run tests")
 
 
 class ObjdumpResolverTests(unittest.TestCase):
@@ -56,12 +199,6 @@ class ObjdumpResolverTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"EMSDK": str(emsdk)}), \
                     mock.patch.object(tool.subprocess, "run", return_value=mock.Mock(stdout="")):
                 self.assertEqual(tool.resolve_objdump(str(root / "emcc")), str(objdump))
-
-
-class ToolchainPresentTests(unittest.TestCase):
-    @unittest.skipUnless(os.environ.get("WASM_TESTS_REQUIRE_EMCC"), "CI sets this so the link tests cannot skip")
-    def test_ci_has_emcc_and_node(self):
-        self.assertTrue(EMCC and NODE, "emcc and node are required for the link-and-run tests")
 
 
 @unittest.skipUnless(EMCC and NODE, "needs emcc and node")
@@ -123,6 +260,43 @@ class LinkAndRunTests(unittest.TestCase):
 
     def test_the_consumer_uses_skias_trivial_abi(self):
         self.assertIn("-DSK_TRIVIAL_ABI=[[clang::trivial_abi]]", Path(tool.__file__).read_text())
+
+    def test_both_links_accept_a_cxx20_consumer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = self.package(Path(tmp), False)
+            self.assertEqual(self.check(archive, "scalar", CXX20_CONSUMER), [])
+
+    def test_duplicate_definitions_do_not_hide_unresolved_members(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = self.package(root, False)
+            (root / "duplicate.cpp").write_text('extern "C" int unused() { return 9; }\n')
+            subprocess.run([EMCC, "-c", str(root / "duplicate.cpp"), "-o", str(root / "duplicate.o")],
+                           check=True, capture_output=True)
+            subprocess.run([EMCC.replace("emcc", "emar"), "rcs", str(root / "libduplicate.a"),
+                            str(root / "duplicate.o")], check=True, capture_output=True)
+            (root / "other.cpp").write_text('extern "C" int unused() { return 9; }\n')
+            subprocess.run([EMCC, "-c", str(root / "other.cpp"), "-o", str(root / "other.o")],
+                           check=True, capture_output=True)
+            subprocess.run([EMCC.replace("emcc", "emar"), "rcs", str(root / "libother.a"),
+                            str(root / "other.o")], check=True, capture_output=True)
+            with zipfile.ZipFile(archive, "w") as bundle:
+                bundle.write(root / "libprobe.a", "wasm/lib/Release/libprobe.a")
+                bundle.write(root / "libduplicate.a", "wasm/lib/Release/libduplicate.a")
+                bundle.write(root / "libother.a", "wasm/lib/Release/libother.a")
+            self.assertEqual(self.check(archive, "scalar"), [])
+
+            (root / "duplicate.cpp").write_text('extern "C" int absent();\nextern "C" int unused() { return absent(); }\n')
+            subprocess.run([EMCC, "-c", str(root / "duplicate.cpp"), "-o", str(root / "duplicate.o")],
+                           check=True, capture_output=True)
+            subprocess.run([EMCC.replace("emcc", "emar"), "rcs", str(root / "libduplicate.a"),
+                            str(root / "duplicate.o")], check=True, capture_output=True)
+            with zipfile.ZipFile(archive, "w") as bundle:
+                bundle.write(root / "libprobe.a", "wasm/lib/Release/libprobe.a")
+                bundle.write(root / "libduplicate.a", "wasm/lib/Release/libduplicate.a")
+                bundle.write(root / "libother.a", "wasm/lib/Release/libother.a")
+            problems = self.check(archive, "scalar")
+            self.assertTrue(problems and "force-linking every member" in problems[0], problems)
 
     def test_an_archive_missing_an_expected_library_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as inc:

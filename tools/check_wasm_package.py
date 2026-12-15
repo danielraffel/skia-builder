@@ -20,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 CONSUMER = r'''
 #include "modules/skottie/include/Skottie.h"
@@ -41,13 +41,16 @@ int main() {
 
 def leb128(data: bytes, pos: int) -> tuple[int, int]:
     result = shift = 0
-    while True:
+    for _ in range(10):
+        if pos >= len(data):
+            raise ValueError("truncated LEB128 value")
         byte = data[pos]
         pos += 1
         result |= (byte & 0x7F) << shift
         if not byte & 0x80:
             return result, pos
         shift += 7
+    raise ValueError("LEB128 value is too large")
 
 
 def target_features(wasm: bytes) -> set[str]:
@@ -55,25 +58,38 @@ def target_features(wasm: bytes) -> set[str]:
     if wasm[:4] != b"\0asm":
         raise ValueError("not a WebAssembly binary")
     pos = 8
+    features = set()
     while pos < len(wasm):
         section, pos = wasm[pos], pos + 1
         size, pos = leb128(wasm, pos)
         end = pos + size
+        if end > len(wasm):
+            raise ValueError("truncated WebAssembly section")
         if section == 0:
             length, body = leb128(wasm, pos)
+            if body + length > end:
+                raise ValueError("truncated WebAssembly custom section name")
             if wasm[body:body + length] == b"target_features":
                 body += length
                 count, body = leb128(wasm, body)
-                features = set()
                 for _ in range(count):
+                    if body >= end:
+                        raise ValueError("truncated WebAssembly target feature")
                     prefix, body = wasm[body], body + 1
                     length, body = leb128(wasm, body)
+                    if body + length > end:
+                        raise ValueError("truncated WebAssembly target feature name")
+                    if prefix not in (ord("+"), ord("-")):
+                        raise ValueError("invalid WebAssembly target feature prefix")
                     if chr(prefix) == "+":
                         features.add(wasm[body:body + length].decode())
                     body += length
-                return features
+                if body != end:
+                    raise ValueError("trailing WebAssembly target feature data")
+                pos = end
+                continue
         pos = end
-    return set()
+    return features
 
 
 # Mirrors LIBS["wasm"] in build-skia.py; move_libs only warns about a missing one.
@@ -82,28 +98,12 @@ EXPECTED_LIBS = ("libskia.a", "libskottie.a", "libjsonreader.a", "libskresources
 # Skia's Wasm GPU build calls GL; CanvasKit links the same way.
 WHOLE_ARCHIVE_FLAGS = ("-lGL", "-sMAX_WEBGL_VERSION=2")
 UNICODE_BACKENDS = ("libskunicode_icu.a", "libskunicode_libgrapheme.a")
-
-
-def archive_members(path: Path):
-    """``(name, bytes)`` of each object member of an ``ar`` archive."""
-    data = path.read_bytes()
-    if data[:8] != b"!<arch>\n":
-        raise ValueError(f"{path.name} is not an ar archive")
-    pos = 8
-    while pos + 60 <= len(data):
-        name = data[pos:pos + 16].decode("ascii", "replace").strip()
-        size = int(data[pos + 48:pos + 58])
-        body = data[pos + 60:pos + 60 + size]
-        pos += 60 + size + (size & 1)
-        if name in ("/", "//", "/SYM64/") or name.startswith("__.SYMDEF"):
-            continue  # the archive's symbol and long-name tables
-        if body[:4] != b"\0asm":
-            # LTO bitcode or anything else cannot be inspected for SIMD.
-            raise ValueError(f"{path.name}:{name} is not a WebAssembly object; cannot inspect it")
-        yield name, body
-
-
-SIMD_INSTRUCTION = re.compile(r"\b(?:v128|i8x16|i16x8|i32x4|i64x2|f32x4|f64x2)\.[a-z_0-9.]+")
+MAX_PACKAGE_ENTRIES = 8_192
+MAX_PACKAGE_COMPRESSED_BYTES = 128 * 1024 * 1024
+MAX_PACKAGE_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
+MAX_PACKAGE_MEMBER_BYTES = 64 * 1024 * 1024
+MAX_AR_BYTES = 256 * 1024 * 1024
+MAX_AR_MEMBERS = 100_000
 
 
 def resolve_objdump(emcc: str) -> str:
@@ -122,7 +122,6 @@ def resolve_objdump(emcc: str) -> str:
             found = shutil.which(candidate)
             if found:
                 return found
-
     candidates = []
     emsdk = os.environ.get("EMSDK")
     if emsdk:
@@ -135,6 +134,72 @@ def resolve_objdump(emcc: str) -> str:
     if found:
         return found
     raise RuntimeError(f"cannot find llvm-objdump for {emcc}")
+
+
+def archive_members(path: Path):
+    """``(name, bytes)`` of each object member of an ``ar`` archive."""
+    try:
+        if path.stat().st_size > MAX_AR_BYTES:
+            raise ValueError(f"{path.name} exceeds the ar archive size limit")
+        data = path.read_bytes()
+    except OSError as error:
+        raise ValueError(f"cannot read {path.name}: {error}") from error
+    if data[:8] != b"!<arch>\n":
+        raise ValueError(f"{path.name} is not an ar archive")
+    pos = 8
+    member_count = 0
+    while pos < len(data):
+        member_count += 1
+        if member_count > MAX_AR_MEMBERS:
+            raise ValueError(f"{path.name} exceeds the ar member limit")
+        if len(data) - pos < 60:
+            raise ValueError(f"{path.name} has a truncated ar header")
+        header = data[pos:pos + 60]
+        if header[58:60] != b"`\n":
+            raise ValueError(f"{path.name} has an invalid ar header trailer")
+        try:
+            name = header[:16].decode("ascii").rstrip(" ")
+        except UnicodeDecodeError as error:
+            raise ValueError(f"{path.name} has a non-ASCII member name") from error
+        def number(start: int, end: int, base: int, field: str) -> int:
+            try:
+                text = header[start:end].decode("ascii").strip(" ")
+            except UnicodeDecodeError as error:
+                raise ValueError(f"{path.name}:{name} has an invalid {field}") from error
+            digits = "0123456789" if base == 10 else "01234567"
+            if not text or any(char not in digits for char in text):
+                raise ValueError(f"{path.name}:{name} has an invalid {field}")
+            return int(text, base)
+
+        special = name in (
+            "/", "//", "/SYM64/", "__.SYMDEF", "__.SYMDEF SORTED",
+            "__.SYMDEF_64", "__.SYMDEF_64 SORTED",
+        )
+        if not special:
+            number(16, 28, 10, "timestamp")
+            number(28, 34, 10, "uid")
+            number(34, 40, 10, "gid")
+            number(40, 48, 8, "mode")
+        size = number(48, 58, 10, "member size")
+        body_start = pos + 60
+        body_end = body_start + size
+        if body_end > len(data):
+            raise ValueError(f"{path.name}:{name} has a truncated member")
+        pos = body_end
+        if size & 1:
+            if pos >= len(data) or data[pos:pos + 1] != b"\n":
+                raise ValueError(f"{path.name}:{name} has an invalid padding byte")
+            pos += 1
+        body = data[body_start:body_end]
+        if special:
+            continue  # the archive's symbol and long-name tables
+        if body[:4] != b"\0asm":
+            # LTO bitcode or anything else cannot be inspected for SIMD.
+            raise ValueError(f"{path.name}:{name} is not a WebAssembly object; cannot inspect it")
+        yield name, body
+
+
+SIMD_INSTRUCTION = re.compile(r"\b(?:v128|i8x16|i16x8|i32x4|i64x2|f32x4|f64x2)\.[a-z_0-9.]+")
 
 
 def simd_members(libs: list[Path], objdump: str) -> tuple[list[str], list[str]]:
@@ -164,14 +229,41 @@ def include_root(root: Path) -> Path:
     return found.parents[3]
 
 
+def extract_package(archive: Path, destination: Path) -> None:
+    """Extract a bounded, relative ZIP package."""
+    try:
+        compressed = archive.stat().st_size
+    except OSError as error:
+        raise ValueError(f"cannot stat {archive.name}: {error}") from error
+    if compressed > MAX_PACKAGE_COMPRESSED_BYTES:
+        raise ValueError(f"{archive.name} exceeds the compressed package size limit")
+    with zipfile.ZipFile(archive) as bundle:
+        entries = bundle.infolist()
+        if len(entries) > MAX_PACKAGE_ENTRIES:
+            raise ValueError(f"{archive.name} exceeds the package member limit")
+        uncompressed = 0
+        for entry in entries:
+            if entry.file_size > MAX_PACKAGE_MEMBER_BYTES:
+                raise ValueError(f"{archive.name}:{entry.filename} exceeds the member size limit")
+            uncompressed += entry.file_size
+            if uncompressed > MAX_PACKAGE_UNCOMPRESSED_BYTES:
+                raise ValueError(f"{archive.name} exceeds the uncompressed package size limit")
+            relative = PurePosixPath(entry.filename)
+            if relative.is_absolute() or ".." in relative.parts:
+                raise ValueError(f"{archive.name} contains an unsafe member path")
+        bundle.extractall(destination)
+
+
 def check(emcc: str, archive: Path, variant: str, consumer: str = CONSUMER,
           node: str = "node", include: Path | None = None,
           expected: tuple[str, ...] = EXPECTED_LIBS, backends: tuple[str, ...] = UNICODE_BACKENDS,
           whole_flags: tuple[str, ...] = WHOLE_ARCHIVE_FLAGS) -> list[str]:
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        with zipfile.ZipFile(archive) as bundle:
-            bundle.extractall(work / "pkg")
+        try:
+            extract_package(archive, work / "pkg")
+        except (OSError, ValueError, zipfile.BadZipFile) as error:
+            return [f"cannot extract {archive.name}: {error}"]
         libs = sorted((work / "pkg").rglob("lib*.a"))
         if not libs:
             return [f"{archive.name} ships no static libraries"]
@@ -184,21 +276,20 @@ def check(emcc: str, archive: Path, variant: str, consumer: str = CONSUMER,
         (work / "consumer.cpp").write_text(consumer)
         # Skia's Wasm producer builds with is_trivial_abi; the consumer must
         # pass sk_sp by value the same way.
-        command = [emcc, "-std=c++17", "-O1", "-DSK_TRIVIAL_ABI=[[clang::trivial_abi]]", f"-I{include or include_root(work / 'pkg')}",
+        command = [emcc, "-std=c++20", "-O1", "-DSK_TRIVIAL_ABI=[[clang::trivial_abi]]", f"-I{include or include_root(work / 'pkg')}",
                    str(work / "consumer.cpp"), "-Wl,--start-group", *map(str, libs), "-Wl,--end-group",
                    "-sERROR_ON_UNDEFINED_SYMBOLS=1", "-sALLOW_MEMORY_GROWTH=1",
                    "-o", str(work / "consumer.js")]
         built = subprocess.run(command, capture_output=True, text=True)
         if built.returncode:
             return [f"linking the consumer against {archive.name} failed:\n{built.stderr[-4000:]}"]
-        # The smoke link loads only what Skottie needs.  Force every shipped
-        # member into a second, link-only pass so an unresolved reference in
-        # an unused module (SVG, paragraph, ...) still fails the package.
+        # Skia repeats some definitions across archives. Allow those while
+        # force-linking every member to catch unresolved references.
         whole = subprocess.run(
-            [emcc, "-std=c++17", "-O0", "-DSK_TRIVIAL_ABI=[[clang::trivial_abi]]", str(work / "consumer.cpp"),
+            [emcc, "-std=c++20", "-O0", "-DSK_TRIVIAL_ABI=[[clang::trivial_abi]]", str(work / "consumer.cpp"),
              f"-I{include or include_root(work / 'pkg')}", "-Wl,--whole-archive", *map(str, libs),
              "-Wl,--no-whole-archive", "-Wl,--no-gc-sections", "-sERROR_ON_UNDEFINED_SYMBOLS=1", "-sALLOW_MEMORY_GROWTH=1",
-             *whole_flags, "-o", str(work / "whole.js")], capture_output=True, text=True)
+             "-Wl,--allow-multiple-definition", *whole_flags, "-o", str(work / "whole.js")], capture_output=True, text=True)
         if whole.returncode:
             return [f"force-linking every member of {archive.name} failed:\n{whole.stderr[-4000:]}"]
         ran = subprocess.run([node, str(work / "consumer.js")], capture_output=True, text=True, timeout=120)

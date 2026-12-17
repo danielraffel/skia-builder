@@ -658,6 +658,12 @@ class SkiaBuildScript:
         os.chdir(SKIA_SRC_DIR)
         colored_print("Syncing Deps...", Colors.OKBLUE)
         command = [sys.executable, "tools/git-sync-deps"]
+        # Native Windows ARM64 builds do not use Emscripten. Skia's dependency
+        # helper otherwise runs activate-emsdk unconditionally, whose pinned
+        # release only ships an x64 host SDK and fails before native GN runs.
+        import platform
+        if sys.platform == "win32" and platform.machine().lower() in ("arm64", "aarch64"):
+            os.environ["GIT_SYNC_DEPS_SKIP_EMSDK"] = "1"
         # googlesource occasionally terminates a large fetch with HTTP 502 or
         # an incomplete chunked response.  The checkout is safe to retry: the
         # helper resumes the shallow clones and verifies each pinned revision.

@@ -136,6 +136,17 @@ def resolve_objdump(emcc: str) -> str:
     raise RuntimeError(f"cannot find llvm-objdump for {emcc}")
 
 
+def resolve_emxx(emcc: str) -> str:
+    """Use Emscripten's C++ driver when linking C++ Skia archives."""
+    candidate = Path(emcc).with_name("em++")
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    found = shutil.which("em++")
+    if found:
+        return found
+    raise RuntimeError(f"cannot find em++ beside {emcc}")
+
+
 def archive_members(path: Path):
     """``(name, bytes)`` of each object member of an ``ar`` archive."""
     try:
@@ -276,7 +287,8 @@ def check(emcc: str, archive: Path, variant: str, consumer: str = CONSUMER,
         (work / "consumer.cpp").write_text(consumer)
         # Skia's Wasm producer builds with is_trivial_abi; the consumer must
         # pass sk_sp by value the same way.
-        command = [emcc, "-std=c++20", "-O1", "-DSK_TRIVIAL_ABI=[[clang::trivial_abi]]", f"-I{include or include_root(work / 'pkg')}",
+        emxx = resolve_emxx(emcc)
+        command = [emxx, "-std=c++20", "-O1", "-DSK_TRIVIAL_ABI=[[clang::trivial_abi]]", f"-I{include or include_root(work / 'pkg')}",
                    str(work / "consumer.cpp"), "-Wl,--start-group", *map(str, libs), "-Wl,--end-group",
                    "-sERROR_ON_UNDEFINED_SYMBOLS=1", "-sALLOW_MEMORY_GROWTH=1",
                    "-o", str(work / "consumer.js")]
@@ -286,7 +298,7 @@ def check(emcc: str, archive: Path, variant: str, consumer: str = CONSUMER,
         # Skia repeats some definitions across archives. Allow those while
         # force-linking every member to catch unresolved references.
         whole = subprocess.run(
-            [emcc, "-std=c++20", "-O0", "-DSK_TRIVIAL_ABI=[[clang::trivial_abi]]", str(work / "consumer.cpp"),
+            [emxx, "-std=c++20", "-O0", "-DSK_TRIVIAL_ABI=[[clang::trivial_abi]]", str(work / "consumer.cpp"),
              f"-I{include or include_root(work / 'pkg')}", "-Wl,--whole-archive", *map(str, libs),
              "-Wl,--no-whole-archive", "-Wl,--no-gc-sections", "-sERROR_ON_UNDEFINED_SYMBOLS=1", "-sALLOW_MEMORY_GROWTH=1",
              "-Wl,--allow-multiple-definition", *whole_flags, "-o", str(work / "whole.js")], capture_output=True, text=True)

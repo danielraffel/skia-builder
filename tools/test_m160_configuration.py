@@ -25,6 +25,17 @@ spec.loader.exec_module(build_skia)
 
 
 class BuildConfigurationTests(unittest.TestCase):
+    def test_windows_arm64_dependency_sync_skips_emsdk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(build_skia, "SKIA_SRC_DIR", Path(tmp)), \
+                    patch.object(build_skia.sys, "platform", "win32"), \
+                    patch("platform.machine", return_value="ARM64"), \
+                    patch.object(build_skia.subprocess, "run") as run, \
+                    patch.dict(os.environ, {}, clear=False):
+                build_skia.SkiaBuildScript().sync_deps()
+                self.assertEqual(os.environ["GIT_SYNC_DEPS_SKIP_EMSDK"], "1")
+                self.assertEqual(run.call_args.args[0][-1], "tools/git-sync-deps")
+
     def test_builds_package_the_same_packed_422_config_used_to_compile(self):
         cases = [
             ("mac", "gpu", 160), ("ios", "gpu", 160), ("visionos", "gpu", 160),

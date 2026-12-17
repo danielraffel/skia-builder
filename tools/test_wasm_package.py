@@ -200,6 +200,18 @@ class ObjdumpResolverTests(unittest.TestCase):
                     mock.patch.object(tool.subprocess, "run", return_value=mock.Mock(stdout="")):
                 self.assertEqual(tool.resolve_objdump(str(root / "emcc")), str(objdump))
 
+    def test_cxx_link_uses_the_emplusplus_driver_beside_emcc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            emcc = root / "emcc"
+            emxx = root / "em++"
+            emcc.write_text("")
+            emxx.write_text("")
+            emcc.chmod(0o755)
+            emxx.chmod(0o755)
+            with mock.patch("check_wasm_package.shutil.which", return_value=None):
+                self.assertEqual(tool.resolve_emxx(str(emcc)), str(emxx))
+
 
 @unittest.skipUnless(EMCC and NODE, "needs emcc and node")
 class LinkAndRunTests(unittest.TestCase):

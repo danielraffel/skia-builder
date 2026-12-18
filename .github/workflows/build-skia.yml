@@ -549,6 +549,32 @@ jobs:
         shell: bash
         run: python tools/check_windows_archive.py "${{ steps.archive.outputs.name }}.zip"
 
+      - name: Write and prove Wasm legal manifest and toolchain receipt
+        if: steps.check.outputs.should_build == 'true' && matrix.platform == 'wasm' && !inputs.test_mode
+        shell: bash
+        env:
+          CONFIG: ${{ matrix.config || 'Release' }}
+          ARCH: ${{ matrix.arch }}
+          VARIANT: ${{ matrix.variant }}
+          ARCHIVE: ${{ steps.archive.outputs.name }}.zip
+        run: |
+          set -euo pipefail
+          source_root=build/src/skia
+          dir="build/tmp/skia/wasm_${CONFIG}_${ARCH}_${VARIANT}"
+          python3 tools/write_legal_manifest.py provenance/legal-manifest.json \
+            --archive "$ARCHIVE" --source-root "$source_root" --out-dir "$ARCH=$dir" \
+            --platform wasm --variant "$VARIANT" --configuration "$CONFIG" \
+            --gn "$PWD/$source_root/bin/gn" \
+            --toolchain-root "$source_root/third_party/externals/emsdk/upstream" \
+            --expect-skia-revision "$SKIA_REVISION" --expect-dawn-revision "$DAWN_REVISION" \
+            --content-addressed-dir provenance-assets
+          python3 tools/write_legal_manifest.py provenance-assets/*.legal-manifest.sha256-*.json \
+            --archive "$ARCHIVE" --check \
+            --expect-skia-revision "$SKIA_REVISION" --expect-dawn-revision "$DAWN_REVISION"
+          python3 tools/write_emsdk_toolchain_receipt.py provenance/emsdk-toolchain.json \
+            --archive "$ARCHIVE" --source-root "$source_root" --out-dir "$dir" \
+            --content-addressed-dir provenance-assets
+
       # Linux and Windows cells publish the same two records the Apple cells
       # do: a legal manifest and a toolchain receipt, written beside the
       # archive and bound to its sha256 so the archive's bytes stay unchanged.
@@ -915,9 +941,7 @@ jobs:
             name="$(basename "$cell")"
             # Apple cells are attested by attest-apple.
             case "$name" in
-              skia-build-linux-*|skia-build-win-*|skia-build-android-*) records=required ;;
-              # wasm cells publish no records; their archive is still attested.
-              skia-build-wasm-*) records=none ;;
+              skia-build-linux-*|skia-build-win-*|skia-build-android-*|skia-build-wasm-*) ;;
               *) continue ;;
             esac
             if [ "$TEST_MODE" = "true" ]; then
@@ -928,12 +952,21 @@ jobs:
               missing=1
               continue
             fi
-            if [ "$records" = required ] && [ ! -d "$cell/provenance-assets" ]; then
-              echo "::error::$name has no provenance records; a Linux, Windows or Android archive is never published unattested"
+            if [ ! -d "$cell/provenance-assets" ]; then
+              echo "::error::$name requires provenance records for attestation"
               missing=1
               continue
             fi
             shopt -s nullglob
+            if [[ "$name" == skia-build-wasm-* ]]; then
+              for kind in legal-manifest emsdk-toolchain; do
+                records=("$cell"/provenance-assets/"$name.$kind".sha256-*.json)
+                if [ "${#records[@]}" -ne 1 ] || [ ! -f "${records[0]}" ]; then
+                  echo "::error::$name requires one $kind file"
+                  exit 1
+                fi
+              done
+            fi
             files=("$name.zip")
             for record in "$cell"/provenance-assets/*.json; do files+=("provenance-assets/${record##*/}"); done
             shopt -u nullglob
@@ -1309,18 +1342,15 @@ jobs:
         if: ${{ !inputs.test_mode }}
         run: python3 src/tools/check_windows_archive.py ./skia-build-win-*/*.zip
 
-      # Never publish an M160+ release without both Wasm archives, each with an
-      # attestation bundle that names the archive's sha256.  Test-mode runs
-      # attest nothing, so they only require the archives.
-      - name: Require the Wasm archives and their attestations
+      - name: Require the Wasm archives and their attested provenance
         env:
           MILESTONE: ${{ needs.resolve-skia.outputs.milestone }}
           TEST_MODE: ${{ inputs.test_mode }}
         run: |
           set -euo pipefail
-          attestation=()
-          if [ "$TEST_MODE" != "true" ]; then attestation=(--attestation skia-build-native-attestation); fi
-          python3 src/tools/require_wasm_archives.py --milestone "$MILESTONE" --archives . ${attestation[@]+"${attestation[@]}"}
+          provenance=(--test-mode)
+          if [ "$TEST_MODE" != "true" ]; then provenance=(--attestation skia-build-native-attestation); fi
+          python3 src/tools/require_wasm_archives.py --milestone "$MILESTONE" --archives . "${provenance[@]}"
 
       # Re-running a release for an existing tag must not change published
       # bytes that consumers pinned.  Identical assets are skipped, new assets

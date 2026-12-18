@@ -199,15 +199,17 @@ class WorkflowConfigurationTests(unittest.TestCase):
         self.assertEqual(selections["160", "all"], selections["158", "all"] | {simd})
         self.assertEqual(selections["160", "wasm"], {scalar, simd})
         files = find_release_files_block(workflow).splitlines()
+        self.assertIn("./skia-build-*/provenance-assets/*.json", files)
+        self.assertIn("./skia-build-*-attestation/*.sigstore.json", files)
         for name in (scalar, simd):
             self.assertIn(f"./{name}/{name}.zip", files)
 
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
+            subjects_by_cell = {}
             for name in (scalar, simd):
                 cell = work / "cells" / name
-                cell.mkdir(parents=True)
-                (cell / f"{name}.zip").write_bytes(name.encode())
+                subjects_by_cell.update(stage_wasm_cell(cell, name))
             subprocess.run(
                 ["bash", "-e", "-c", listing_script("attest-native")], check=True, cwd=work,
                 env={**os.environ, "TEST_MODE": "false", "MILESTONE": "160", "PLATFORMS": "all",
@@ -216,7 +218,23 @@ class WorkflowConfigurationTests(unittest.TestCase):
             )
             self.assertEqual(set((work / "cells.txt").read_text().split()), {scalar, simd})
             subjects = (work / "subjects.sha256").read_text().splitlines()
-            self.assertEqual({line.split()[1] for line in subjects}, {f"{scalar}.zip", f"{simd}.zip"})
+            self.assertEqual({name: digest for digest, name in map(str.split, subjects)}, subjects_by_cell)
+
+
+def stage_wasm_cell(cell, name):
+    records = cell / "provenance-assets"
+    records.mkdir(parents=True)
+    archive = cell / f"{name}.zip"
+    archive.write_bytes(name.encode())
+    subjects = {archive.name: sha256_file(archive)}
+    for kind in ("legal-manifest", "emsdk-toolchain"):
+        receipt = records / "receipt.json"
+        receipt.write_text(json.dumps({"kind": kind, "archive": archive.name}))
+        digest = sha256_file(receipt)
+        asset = f"{name}.{kind}.sha256-{digest}.json"
+        receipt.rename(records / asset)
+        subjects[asset] = digest
+    return subjects
 
 
 def write_bundle(directory, name, subjects):
@@ -236,12 +254,9 @@ class WasmPublicationGateTests(unittest.TestCase):
     def stage(self, root, names, bundles):
         attestation = root / "att"
         attestation.mkdir(exist_ok=True)
-        for name in names:
-            (root / name).mkdir()
-            (root / name / f"{name}.zip").write_bytes(name.encode())
+        staged = {name: stage_wasm_cell(root / name, name) for name in names}
         for name in bundles:
-            digest = sha256_file(root / name / f"{name}.zip") if (root / name).exists() else "0" * 64
-            write_bundle(attestation, name, {f"{name}.zip": digest})
+            write_bundle(attestation, name, staged[name])
         return attestation
 
     def run_gate(self, milestone, root, attestation):
@@ -265,6 +280,47 @@ class WasmPublicationGateTests(unittest.TestCase):
             attestation = self.stage(root, self.NAMES, self.NAMES[:1])
             write_bundle(attestation, self.NAMES[1], {f"{self.NAMES[1]}.zip": "0" * 64})
             self.assertTrue(any("does not attest" in p for p in self.run_gate(160, root, attestation)))
+
+    def test_release_refuses_each_missing_wasm_record(self):
+        for name in self.NAMES:
+            for kind in ("legal-manifest", "emsdk-toolchain"):
+                with self.subTest(name=name, kind=kind), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    attestation = self.stage(root, self.NAMES, self.NAMES)
+                    self.assertEqual(self.run_gate(161, root, attestation), [])
+                    next((root / name / "provenance-assets").glob(f"*.{kind}.*")).unlink()
+                    cli = [sys.executable, require_wasm_archives.__file__,
+                           "--milestone", "161", "--archives", str(root)]
+                    result = subprocess.run([*cli, "--attestation", str(attestation)],
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(f"{name}: expected one {kind} file, found 0 matches", result.stderr)
+                    self.assertEqual(subprocess.run(cli, capture_output=True).returncode, 2)
+                    self.assertEqual(self.run_gate(161, root, None), [])
+
+    def test_release_refuses_records_outside_the_attestation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            attestation = self.stage(root, self.NAMES, ())
+            for name in self.NAMES:
+                archive = root / name / f"{name}.zip"
+                write_bundle(attestation, name, {archive.name: sha256_file(archive)})
+            problems = self.run_gate(161, root, attestation)
+            self.assertEqual(len(problems), 4, problems)
+            self.assertTrue(all("does not attest" in problem for problem in problems))
+
+    def test_release_refuses_duplicate_and_misnamed_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            attestation = self.stage(root, self.NAMES, self.NAMES)
+            records = root / self.NAMES[0] / "provenance-assets"
+            legal = next(records.glob("*.legal-manifest.*"))
+            legal.with_name(legal.name.replace(sha256_file(legal), "0" * 64)).write_bytes(legal.read_bytes())
+            receipt = next(records.glob("*.emsdk-toolchain.*"))
+            receipt.write_text("{}")
+            problems = self.run_gate(161, root, attestation)
+            self.assertTrue(any("found 2 matches" in problem for problem in problems), problems)
+            self.assertTrue(any("does not carry its own sha256" in problem for problem in problems), problems)
 
     def test_older_milestones_accept_the_scalar_only_set(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -300,8 +356,7 @@ class WasmPublicationGateTests(unittest.TestCase):
             with self.subTest(milestone=milestone, platforms=platforms), tempfile.TemporaryDirectory() as tmp:
                 work = Path(tmp)
                 cell = work / "cells" / self.NAMES[0]
-                cell.mkdir(parents=True)
-                (cell / f"{self.NAMES[0]}.zip").write_bytes(b"x")
+                stage_wasm_cell(cell, self.NAMES[0])
                 result = subprocess.run(
                     ["bash", "-e", "-c", listing_script("attest-native")], cwd=work, capture_output=True,
                     env={**os.environ, "TEST_MODE": "false", "MILESTONE": milestone, "PLATFORMS": platforms,

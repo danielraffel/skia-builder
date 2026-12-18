@@ -272,7 +272,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git clone --depth 1 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
+          emsdk_commit=ca38f487f28b7c3c16f8f70cd0e012099ac4b7e2
+          git init -q "$RUNNER_TEMP/emsdk"
+          git -C "$RUNNER_TEMP/emsdk" fetch -q --depth 1 https://github.com/emscripten-core/emsdk "$emsdk_commit"
+          git -C "$RUNNER_TEMP/emsdk" checkout -q FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/emsdk" rev-parse HEAD)" = "$emsdk_commit"
           "$RUNNER_TEMP/emsdk/emsdk" install 6.0.2
           "$RUNNER_TEMP/emsdk/emsdk" activate 6.0.2
           echo "EMSDK=$RUNNER_TEMP/emsdk" >> "$GITHUB_ENV"
@@ -553,11 +557,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          emxx="build/src/skia/third_party/externals/emsdk/upstream/emscripten/em++"
+          emxx="$RUNNER_TEMP/emsdk/upstream/emscripten/em++"
           mapfile -t libs < <(find "build/${{ matrix.platform }}-${{ matrix.variant }}" -name '*.a' -print)
           "$emxx" -std=c++20 -fno-exceptions -fno-rtti -Ibuild/include \
             example/main-wasm-graphite.cpp "${libs[@]}" \
-            -sERROR_ON_UNDEFINED_SYMBOLS=0 -sSTANDALONE_WASM=1 -o graphite-smoke.wasm
+            -sERROR_ON_UNDEFINED_SYMBOLS=1 -sSTANDALONE_WASM=1 -o graphite-smoke.wasm
 
       - name: Verify Graphite WebGPU slice
         if: steps.check.outputs.should_build == 'true' && matrix.variant == 'graphite-webgpu' && !inputs.test_mode
@@ -571,7 +575,7 @@ jobs:
       # the Emscripten Skia pins, failing on any undefined symbol, and check
       # the binary carries SIMD128 only for the SIMD archive.
       - name: Link and run a Skottie consumer from the Wasm archive
-        if: steps.check.outputs.should_build == 'true' && matrix.platform == 'wasm' && !inputs.test_mode
+        if: steps.check.outputs.should_build == 'true' && matrix.platform == 'wasm' && matrix.variant != 'graphite-webgpu' && !inputs.test_mode
         shell: bash
         run: |
           set -euo pipefail

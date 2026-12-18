@@ -17,9 +17,10 @@ int main() {
     skgpu::graphite::DawnBackendContext backend;
     auto context = skgpu::graphite::ContextFactory::MakeDawn(backend, {});
     if (!context) return 2;
-    skgpu::graphite::Recorder recorder(context.get());
+    auto recorder = context->makeRecorder();
+    if (!recorder) return 3;
     auto paint = SkPaint(SkColors::kRed);
     auto rect = SkRect::MakeWH(32, 32);
-    auto recording = recorder.snap();
-    return (recording && rect.width() > 0 && paint.getColor() == SkColors::kRed) ? 0 : 3;
+    auto recording = recorder->snap();
+    return (recording && rect.width() > 0 && paint.getColor() == SkColors::kRed) ? 0 : 4;
 }

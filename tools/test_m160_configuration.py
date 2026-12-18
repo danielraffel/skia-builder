@@ -348,8 +348,18 @@ class WasmPublicationGateTests(unittest.TestCase):
         check = steps[names.index("Link and run a Skottie consumer from the Wasm archive")]
         self.assertIn("check_wasm_package.py", check["run"])
         self.assertIn("matrix.platform == 'wasm'", check["if"])
+        self.assertIn("matrix.variant != 'graphite-webgpu'", check["if"])
         self.assertLess(names.index("Package binaries"), steps.index(check))
         self.assertLess(steps.index(check), names.index("Upload artifact"))
+
+        smoke = steps[names.index("Build Graphite WebGPU C++ smoke consumer")]
+        self.assertIn("$RUNNER_TEMP/emsdk/upstream/emscripten/em++", smoke["run"])
+        self.assertIn("ERROR_ON_UNDEFINED_SYMBOLS=1", smoke["run"])
+        self.assertNotIn("ERROR_ON_UNDEFINED_SYMBOLS=0", smoke["run"])
+
+        emsdk = steps[names.index("Select emsdk 6.0.2 for Graphite WebGPU")]
+        self.assertIn("ca38f487f28b7c3c16f8f70cd0e012099ac4b7e2", emsdk["run"])
+        self.assertIn("rev-parse HEAD", emsdk["run"])
 
     def test_attest_listing_refuses_a_missing_simd_archive_at_m160(self):
         for milestone, platforms, ok in (("160", "all", False), ("158", "all", True), ("160", "wasm", True)):

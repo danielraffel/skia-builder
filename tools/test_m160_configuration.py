@@ -176,6 +176,32 @@ class BuildConfigurationTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "requires Skia M160"):
                     script.configure_skia()
 
+    def test_graphite_gn_summary_assigns_extra_flags_once(self):
+        script = build_skia.SkiaBuildScript()
+        script.platform, script.variant = "wasm", "graphite-webgpu"
+        summary = script.generate_gn_args_summary("wasm32")
+        self.assertEqual(summary.count("extra_cflags = "), 1)
+        self.assertEqual(summary.count("extra_cflags_cc = "), 1)
+        values = {
+            line.split(" = ", 1)[0]: line.split(" = ", 1)[1]
+            for line in summary.splitlines() if " = " in line and not line.startswith("For ")
+        }
+        for key, value in {
+            "skia_enable_skottie": "false",
+            "skia_enable_skparagraph": "false",
+            "skia_enable_svg": "false",
+            "skia_use_expat": "false",
+        }.items():
+            self.assertEqual(values[key], value)
+
+    def test_graphite_ninja_targets_skip_disabled_modules(self):
+        script = build_skia.SkiaBuildScript()
+        script.platform, script.variant = "wasm", "graphite-webgpu"
+        with patch.object(build_skia, "TMP_DIR", Path("build/tmp")), \
+                patch.object(build_skia.subprocess, "run") as run:
+            script.build_skia("wasm32")
+        self.assertEqual(run.call_args.args[0][-1], "libskia.wasm.a")
+
 
 class WorkflowConfigurationTests(unittest.TestCase):
     def test_m160_adds_a_published_simd_cell_beside_scalar(self):
@@ -250,6 +276,7 @@ def write_bundle(directory, name, subjects):
 
 class WasmPublicationGateTests(unittest.TestCase):
     NAMES = (require_wasm_archives.SCALAR, require_wasm_archives.SIMD)
+    GRAPHITE = require_wasm_archives.GRAPHITE
 
     def stage(self, root, names, bundles):
         attestation = root / "att"
@@ -274,6 +301,18 @@ class WasmPublicationGateTests(unittest.TestCase):
                 attestation = self.stage(root, names, bundles)
                 self.assertEqual(not self.run_gate(160, root, attestation), ok)
 
+    def test_m161_requires_graphite_archive_and_bundle(self):
+        names = self.NAMES + (self.GRAPHITE,)
+        for staged, bundles, ok in (
+            (names, names, True),
+            (self.NAMES, self.NAMES, False),
+            (names, self.NAMES, False),
+        ):
+            with self.subTest(staged=staged, bundles=bundles), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                attestation = self.stage(root, staged, bundles)
+                self.assertEqual(not self.run_gate(161, root, attestation), ok)
+
     def test_a_bundle_for_other_bytes_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -287,16 +326,16 @@ class WasmPublicationGateTests(unittest.TestCase):
                 with self.subTest(name=name, kind=kind), tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
                     attestation = self.stage(root, self.NAMES, self.NAMES)
-                    self.assertEqual(self.run_gate(161, root, attestation), [])
+                    self.assertEqual(self.run_gate(160, root, attestation), [])
                     next((root / name / "provenance-assets").glob(f"*.{kind}.*")).unlink()
                     cli = [sys.executable, require_wasm_archives.__file__,
-                           "--milestone", "161", "--archives", str(root)]
+                           "--milestone", "160", "--archives", str(root)]
                     result = subprocess.run([*cli, "--attestation", str(attestation)],
                                             capture_output=True, text=True)
                     self.assertEqual(result.returncode, 1)
                     self.assertIn(f"{name}: expected one {kind} file, found 0 matches", result.stderr)
                     self.assertEqual(subprocess.run(cli, capture_output=True).returncode, 2)
-                    self.assertEqual(self.run_gate(161, root, None), [])
+                    self.assertEqual(self.run_gate(160, root, None), [])
 
     def test_release_refuses_records_outside_the_attestation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -305,7 +344,7 @@ class WasmPublicationGateTests(unittest.TestCase):
             for name in self.NAMES:
                 archive = root / name / f"{name}.zip"
                 write_bundle(attestation, name, {archive.name: sha256_file(archive)})
-            problems = self.run_gate(161, root, attestation)
+            problems = self.run_gate(160, root, attestation)
             self.assertEqual(len(problems), 4, problems)
             self.assertTrue(all("does not attest" in problem for problem in problems))
 
@@ -334,6 +373,7 @@ class WasmPublicationGateTests(unittest.TestCase):
         attest = workflow["jobs"]["attest-native"]
         self.assertIn("resolve-skia", attest["needs"])
         self.assertIn("M$MILESTONE requires", listing_script("attest-native"))
+        self.assertIn("skia-build-wasm-wasm32-graphite-webgpu-release", listing_script("attest-native"))
         steps = workflow["jobs"]["create-release"]["steps"]
         gate = next(i for i, s in enumerate(steps) if "require_wasm_archives.py" in s.get("run", ""))
         publish = next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("softprops/"))
@@ -348,8 +388,18 @@ class WasmPublicationGateTests(unittest.TestCase):
         check = steps[names.index("Link and run a Skottie consumer from the Wasm archive")]
         self.assertIn("check_wasm_package.py", check["run"])
         self.assertIn("matrix.platform == 'wasm'", check["if"])
+        self.assertIn("matrix.variant != 'graphite-webgpu'", check["if"])
         self.assertLess(names.index("Package binaries"), steps.index(check))
         self.assertLess(steps.index(check), names.index("Upload artifact"))
+
+        smoke = steps[names.index("Build Graphite WebGPU C++ smoke consumer")]
+        self.assertIn("$RUNNER_TEMP/emsdk/upstream/emscripten/em++", smoke["run"])
+        self.assertIn("ERROR_ON_UNDEFINED_SYMBOLS=1", smoke["run"])
+        self.assertNotIn("ERROR_ON_UNDEFINED_SYMBOLS=0", smoke["run"])
+
+        emsdk = steps[names.index("Select emsdk 6.0.2 for Graphite WebGPU")]
+        self.assertIn("ca38f487f28b7c3c16f8f70cd0e012099ac4b7e2", emsdk["run"])
+        self.assertIn("rev-parse HEAD", emsdk["run"])
 
     def test_attest_listing_refuses_a_missing_simd_archive_at_m160(self):
         for milestone, platforms, ok in (("160", "all", False), ("158", "all", True), ("160", "wasm", True)):

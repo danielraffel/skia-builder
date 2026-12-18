@@ -7,6 +7,7 @@ import importlib.util
 import io
 import os
 import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -71,6 +72,22 @@ class PatchScriptPlatformTests(unittest.TestCase):
         # Control: the same tree, patched for Windows, does change.
         patched = self.run_patches("win").decode()
         self.assertIn("defined(_M_X64) && !defined(_M_ARM64EC)", patched)
+
+    def test_graphite_patch_failure_is_fatal(self):
+        tmp = Path(tempfile.mkdtemp(prefix="skia-graphite-patch-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        script = build_skia.SkiaBuildScript.__new__(build_skia.SkiaBuildScript)
+        script.platform = "wasm"
+        script.variant = "graphite-webgpu"
+        cwd = os.getcwd()
+        original = build_skia.SKIA_SRC_DIR
+        build_skia.SKIA_SRC_DIR = tmp
+        try:
+            with self.assertRaises(subprocess.CalledProcessError):
+                script.apply_patches()
+        finally:
+            build_skia.SKIA_SRC_DIR = original
+            os.chdir(cwd)
 
 
 if __name__ == "__main__":

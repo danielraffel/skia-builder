@@ -385,6 +385,47 @@ PLATFORM_GN_ARGS = {
     skia_enable_skshaper = true
     """,
 
+    # Graphite's WebGPU backend is a separate wasm producer.  Keeping the
+    # Ganesh and GL switches explicit makes accidental backend mixing fail in
+    # review and in the slice verifier.
+    "graphite-webgpu": """
+    target_os = "wasm"
+    target_cpu = "wasm"
+    is_component_build = false
+    is_trivial_abi = true
+    werror = true
+    skia_enable_ganesh = false
+    skia_enable_graphite = true
+    skia_use_dawn = true
+    skia_use_webgpu = true
+    skia_use_webgl = false
+    skia_use_gl = false
+    skia_use_vulkan = false
+    skia_use_metal = false
+    skia_use_direct3d = false
+    skia_use_freetype = true
+    skia_use_system_freetype2 = false
+    skia_use_harfbuzz = true
+    skia_use_system_harfbuzz = false
+    skia_use_expat = false
+    skia_use_zlib = true
+    skia_use_libpng_decode = true
+    skia_use_libjpeg_turbo_decode = true
+    skia_use_libwebp_decode = true
+    skia_enable_skottie = false
+    skia_enable_skshaper = true
+    skia_enable_paragraph = false
+    skia_enable_svg = false
+    skia_use_icu = false
+    skia_use_client_icu = false
+    skia_build_for_debugger = false
+    skia_enable_fontmgr_custom_directory = false
+    skia_enable_fontmgr_custom_embedded = true
+    skia_enable_fontmgr_custom_empty = true
+    extra_cflags = ["-fno-exceptions", "-fno-rtti"]
+    extra_cflags_cc = ["-fno-exceptions", "-fno-rtti"]
+    """,
+
     # skia_use_partition_alloc: Skia's standalone clang build compiles raw_ptr
     # against PartitionAlloc with BackupRefPtr on, and the libraries packaged
     # here do not include its RawPtrBackupRefImpl, so consumers fail to link
@@ -523,7 +564,7 @@ class SkiaBuildScript:
         parser.add_argument("-archs", help="Target architectures (comma-separated)")
         parser.add_argument("-branch", help="Skia Git branch to checkout", default="main")
         parser.add_argument("-revision", help="Immutable Skia commit to build (40 hex characters)")
-        parser.add_argument("-variant", choices=["cpu", "gpu", "gpu-simd"], default="gpu",
+        parser.add_argument("-variant", choices=["cpu", "gpu", "gpu-simd", "graphite-webgpu"], default="gpu",
                            help="Build variant: cpu, gpu, or gpu-simd (WebAssembly SIMD128)")
         parser.add_argument("-target", choices=["device", "simulator", "all"], default="all",
                            help="Build target for iOS/visionOS: device, simulator, or all")
@@ -552,7 +593,7 @@ class SkiaBuildScript:
         if self.revision and not re.fullmatch(r"[0-9a-f]{40}", self.revision):
             parser.error("-revision must be a full 40-character lowercase commit SHA")
         self.variant = args.variant
-        if self.variant == "gpu-simd" and self.platform != "wasm":
+        if self.variant in ("gpu-simd", "graphite-webgpu") and self.platform != "wasm":
             parser.error("-variant gpu-simd is only supported for wasm")
         self.target = args.target
         self.shallow_clone = args.shallow
@@ -612,6 +653,12 @@ class SkiaBuildScript:
             return BASE_DIR / f"android{variant_suffix}{abi}" / "lib"
         else:  # Windows
             return BASE_DIR / f"win{variant_suffix}" / "lib"
+
+    def libraries_for_variant(self):
+        """Return only the Ninja/package libraries enabled by this variant."""
+        if self.variant == "graphite-webgpu":
+            return ["libskia.a"]
+        return LIBS[self.platform]
 
     def setup_depot_tools(self):
         if not DEPOT_TOOLS_PATH.exists():
@@ -723,9 +770,30 @@ class SkiaBuildScript:
         if self.variant == "cpu":
             gn_args += PLATFORM_GN_ARGS_CPU[self.platform]
             gn_args += CPU_ONLY_GN_ARGS
+        elif self.variant == "graphite-webgpu":
+            gn_args += PLATFORM_GN_ARGS["graphite-webgpu"]
         else:
             gn_args += PLATFORM_GN_ARGS[self.platform]
         gn_args += RELEASE_GN_ARGS
+        if self.variant == "graphite-webgpu":
+            # RELEASE_GN_ARGS is shared with the Ganesh wasm row and enables
+            # GL for that producer. Reassert the exclusive Graphite contract
+            # after the shared block so the effective GN values are unambiguous.
+            gn_args += """
+skia_enable_ganesh = false
+skia_enable_graphite = true
+skia_use_dawn = true
+skia_use_webgpu = true
+skia_use_webgl = false
+skia_use_gl = false
+skia_use_vulkan = false
+skia_use_metal = false
+skia_use_expat = false
+skia_enable_skottie = false
+skia_enable_skparagraph = false
+skia_enable_paragraph = false
+skia_enable_svg = false
+"""
         if self.variant == "gpu-simd":
             gn_args += "skia_wasm_simd = true\n"
 
@@ -916,7 +984,7 @@ class SkiaBuildScript:
         output_dir = TMP_DIR / f"{self.platform}_{self.config}_{arch}_{self.variant}"
         
         # Get the list of libraries for the current platform
-        libs_to_build = [self.get_ninja_target_name(lib) for lib in LIBS[self.platform]]
+        libs_to_build = [self.get_ninja_target_name(lib) for lib in self.libraries_for_variant()]
         
         # Construct the ninja command with all library targets
         ninja_command = ["ninja", "-C", str(output_dir)] + libs_to_build
@@ -969,7 +1037,7 @@ class SkiaBuildScript:
         dest_dir.mkdir(parents=True, exist_ok=True)
 
         # Copy the libraries
-        for lib in LIBS[self.platform]:
+        for lib in self.libraries_for_variant():
             src_file = src_dir / self.get_built_library_name(lib)
             dest_file = dest_dir / lib
             if src_file.exists():
@@ -1432,9 +1500,26 @@ class SkiaBuildScript:
             return ANDROID_GN_ARGS.format(cpu=ANDROID_ABI_CPU[arch], ndk="$ANDROID_NDK_HOME").strip()
         if self.variant == "cpu":
             gn_args = BASIC_GN_ARGS + PLATFORM_GN_ARGS_CPU[self.platform] + CPU_ONLY_GN_ARGS
+        elif self.variant == "graphite-webgpu":
+            gn_args = BASIC_GN_ARGS + PLATFORM_GN_ARGS["graphite-webgpu"]
         else:
             gn_args = BASIC_GN_ARGS + PLATFORM_GN_ARGS[self.platform]
         gn_args += RELEASE_GN_ARGS
+        if self.variant == "graphite-webgpu":
+            gn_args += """
+skia_enable_ganesh = false
+skia_enable_graphite = true
+skia_use_dawn = true
+skia_use_webgpu = true
+skia_use_webgl = false
+skia_use_gl = false
+skia_use_vulkan = false
+skia_use_expat = false
+skia_enable_skottie = false
+skia_enable_skparagraph = false
+skia_enable_paragraph = false
+skia_enable_svg = false
+"""
         if self.variant == "gpu-simd":
             gn_args += "skia_wasm_simd = true\n"
         target_cpu = ANDROID_ABI_CPU[arch] if self.platform == "android" else arch
@@ -1533,6 +1618,8 @@ class SkiaBuildScript:
 
         # Apply .patch files using git apply
         for patch_file in sorted(patches_dir.glob("*.patch")):
+            if patch_file.name == "dawn_graphite_webgpu_emscripten.patch" and getattr(self, "variant", "gpu") != "graphite-webgpu":
+                continue
             colored_print(f"Applying patch: {patch_file.name}", Colors.OKBLUE)
 
             # Skia integrated this D3D compatibility change upstream in M152.
@@ -1571,6 +1658,8 @@ class SkiaBuildScript:
                 subprocess.run(["git", "apply", str(patch_file)], check=True)
                 colored_print(f"  Applied {patch_file.name} successfully.", Colors.OKGREEN)
             except subprocess.CalledProcessError as e:
+                if patch_file.name == "dawn_graphite_webgpu_emscripten.patch":
+                    raise
                 colored_print(f"  Warning: Failed to apply {patch_file.name}: {e}", Colors.WARNING)
 
         # Apply Python patch scripts (for complex patches that can't use git diff)

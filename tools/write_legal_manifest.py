@@ -68,7 +68,12 @@ OBJECT_SUFFIXES = (".o", ".obj")
 SKIP_DIRS = {".git", ".cipd", "__pycache__"}
 # Files this repository's build writes into the package; they are governed by
 # the builder's own license, not by any source file.
-BUILDER_METADATA = {"gn_args.txt", "msvc-toolchain.json"}
+BUILDER_METADATA = {
+    "gn_args.txt",
+    "msvc-toolchain.json",
+    "metadata.json",
+    "dawn_graphite_webgpu_emscripten.patch",
+}
 
 Runner = Callable[[list[str], Path], str]
 

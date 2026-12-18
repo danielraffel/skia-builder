@@ -16,7 +16,7 @@ NAME_RE = re.compile(
     r"^skia-build-(?P<platform>mac|ios|visionos|linux|win|android|wasm)"
     r"(?:-(?P<target>device|simulator))?"
     r"-(?P<archs>[a-z0-9_]+(?:-[a-z0-9_]+)*?)"
-    r"-(?P<variant>gpu-simd|[a-z0-9]+)-(?P<config>release|debug)\.zip$")
+    r"-(?P<variant>gpu-simd|graphite-webgpu|[a-z0-9]+)-(?P<config>release|debug)\.zip$")
 ARCHS = {
     "mac": {"arm64", "x86_64"},
     "ios": {"arm64", "x86_64"},
@@ -41,8 +41,8 @@ def cell_for_archive(name: str) -> dict[str, object]:
         raise ValueError(f"{name} is not a skia-build-<platform>-...-<variant>-<config>.zip name")
     platform = match["platform"]
     variant = match["variant"]
-    if (platform == "wasm" and variant not in ("gpu", "gpu-simd")) or (
-            platform != "wasm" and variant == "gpu-simd"):
+    if (platform == "wasm" and variant not in ("gpu", "gpu-simd", "graphite-webgpu")) or (
+            platform != "wasm" and variant in ("gpu-simd", "graphite-webgpu")):
         raise ValueError(f"{name} names an unsupported {platform} variant")
     archs: list[str] = []
     if platform == "android":

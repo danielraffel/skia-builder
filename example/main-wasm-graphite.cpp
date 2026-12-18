@@ -1,0 +1,25 @@
+#include <webgpu/webgpu_cpp.h>
+
+#include "include/core/SkColor.h"
+#include "include/core/SkRect.h"
+#include "include/gpu/graphite/BackendTexture.h"
+#include "include/gpu/graphite/Context.h"
+#include "include/gpu/graphite/Recorder.h"
+#include "include/gpu/graphite/Surface.h"
+#include "include/gpu/graphite/dawn/DawnBackendContext.h"
+#include "include/gpu/graphite/dawn/DawnGraphiteTypes.h"
+
+// Compile-only consumer smoke test. The browser supplies the WebGPU device
+// through emdawnwebgpu, so this lane deliberately does not launch a browser.
+int main() {
+    wgpu::Instance instance = wgpu::CreateInstance();
+    if (!instance) return 1;
+    skgpu::graphite::DawnBackendContext backend;
+    auto context = skgpu::graphite::ContextFactory::MakeDawn(backend, {});
+    if (!context) return 2;
+    skgpu::graphite::Recorder recorder(context.get());
+    auto paint = SkPaint(SkColors::kRed);
+    auto rect = SkRect::MakeWH(32, 32);
+    auto recording = recorder.snap();
+    return (recording && rect.width() > 0 && paint.getColor() == SkColors::kRed) ? 0 : 3;
+}

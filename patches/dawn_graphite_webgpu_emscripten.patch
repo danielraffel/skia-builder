@@ -1,0 +1,73 @@
+--- a/src/gpu/graphite/dawn/DawnCaps.cpp
++++ b/src/gpu/graphite/dawn/DawnCaps.cpp
+@@ -29,6 +29,7 @@
+ #include "src/sksl/SkSLUtil.h"
+
+ #if defined(__EMSCRIPTEN__)
++#include <emscripten/em_asm.h>
+ #include <emscripten/version.h>
+ #endif
+
+@@ -338,7 +339,18 @@
+                                                                        : Layout::kStd430;
+     fResourceBindingReqs.fSeparateTextureAndSamplerBinding = true;
+
+-#if !defined(__EMSCRIPTEN__)
++#if defined(__EMSCRIPTEN__)
++    // EXPERIMENT (skia-wasm): read globalThis.__skiaGraphiteCaps when the context is made,
++    // { storageBuffers: bool, immediates: bool }, so that one build can compare both ways.
++    const int wasmExperiment = EM_ASM_INT({
++        var caps = globalThis["__skiaGraphiteCaps"] || {};
++        return (caps["storageBuffers"] ? 1 : 0) | (caps["immediates"] ? 2 : 0);
++    });
++    fResourceBindingReqs.fUsePushConstantsForIntrinsicConstants =
++            (wasmExperiment & 2) &&
++            limits.maxImmediateSize != WGPU_LIMIT_U32_UNDEFINED &&
++            limits.maxImmediateSize >= DawnGraphicsPipeline::kIntrinsicUniformSize;
++#else
+     // We need 32 bytes push constant for 2 vectors worth of intrinsic data.
+     fResourceBindingReqs.fUsePushConstantsForIntrinsicConstants =
+             limits.maxImmediateSize >= DawnGraphicsPipeline::kIntrinsicUniformSize;
+@@ -368,7 +380,7 @@
+     // WASM doesn't provide a way to query the backend, so can't tell if we are on a backend that
+     // needs to have SSBOs disabled. Pessimistically assume we could be. Once the above conditions
+     // go away in Dawn-native, then we can assume SSBOs are always supported in pure WebGPU too.
+-    fStorageBufferSupport = false;
++    fStorageBufferSupport = (wasmExperiment & 1) && limits.maxStorageBuffersPerShaderStage >= 4;
+ #endif
+
+     fDrawBufferCanBeMapped = false;
+--- a/src/gpu/graphite/dawn/DawnCommandBuffer.cpp
++++ b/src/gpu/graphite/dawn/DawnCommandBuffer.cpp
+@@ -1054,15 +1054,10 @@
+ }
+
+ bool DawnCommandBuffer::updateIntrinsicUniformsAsPushConstant(UniformDataBlock uniformData) {
+-#if !defined(__EMSCRIPTEN__)
+     SkASSERT(fActiveRenderPassEncoder);
+     SkASSERT(uniformData.size() <= DawnGraphicsPipeline::kIntrinsicUniformSize);
+     fActiveRenderPassEncoder.SetImmediates(0, uniformData.data(), uniformData.size());
+     return true;
+-#else
+-    SkASSERT(false); // No push constant support in WASM yet
+-    return false;
+-#endif
+ }
+
+ void DawnCommandBuffer::setViewport(SkIRect viewport) {
+--- a/src/gpu/graphite/dawn/DawnGraphicsPipeline.cpp
++++ b/src/gpu/graphite/dawn/DawnGraphicsPipeline.cpp
+@@ -598,13 +598,11 @@
+         layoutDesc.bindGroupLayoutCount =
+             hasFragmentSamplers ? groupLayouts.size() : groupLayouts.size() - 1;
+         layoutDesc.bindGroupLayouts = groupLayouts.data();
+-#if !defined(__EMSCRIPTEN__)
+         if (sharedContext->caps()
+                     ->resourceBindingRequirements()
+                     .fUsePushConstantsForIntrinsicConstants) {
+             layoutDesc.immediateSize = kIntrinsicUniformSize;
+         }
+-#endif
+         auto layout = device.CreatePipelineLayout(&layoutDesc);
+         if (!layout) {
+             return {};

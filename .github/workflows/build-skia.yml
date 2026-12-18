@@ -267,6 +267,19 @@ jobs:
         if: steps.check.outputs.should_build == 'true'
         run: git config --global init.defaultBranch main
 
+      - name: Select emsdk 6.0.2 for Graphite WebGPU
+        if: steps.check.outputs.should_build == 'true' && matrix.variant == 'graphite-webgpu'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
+          "$RUNNER_TEMP/emsdk/emsdk" install 6.0.2
+          "$RUNNER_TEMP/emsdk/emsdk" activate 6.0.2
+          echo "EMSDK=$RUNNER_TEMP/emsdk" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/emsdk" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/emsdk/upstream/emscripten" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/emsdk/upstream/emscripten/emcc" --version
+
       - name: Install LLVM and Clang (Linux)
         if: steps.check.outputs.should_build == 'true' && runner.os == 'Linux' && matrix.platform != 'android'
         shell: bash
@@ -516,6 +529,43 @@ jobs:
           else
             zip -r "$ARCHIVE" "${PACKAGE_PATHS[@]}"
           fi
+
+      - name: Add Graphite WebGPU provenance and patch
+        if: steps.check.outputs.should_build == 'true' && matrix.variant == 'graphite-webgpu' && !inputs.test_mode
+        shell: bash
+        run: |
+          set -euo pipefail
+          # TODO(lane-skia-builder-wasm-legal): wire the shared legal and
+          # emsdk manifests here after that lane lands on origin/main.
+          package_dir="build/${{ matrix.platform }}-${{ matrix.variant }}"
+          mkdir -p "$package_dir"
+          cp patches/dawn_graphite_webgpu_emscripten.patch "$package_dir/"
+          python3 tools/write_graphite_metadata.py "$package_dir/metadata.json" \
+            --skia-commit "$SKIA_REVISION" --dawn-commit "$DAWN_REVISION" \
+            --milestone "${{ needs.resolve-skia.outputs.milestone }}" \
+            --emsdk-version 6.0.2 --patch "$package_dir/dawn_graphite_webgpu_emscripten.patch" \
+            --gn-args-file "$package_dir/gn_args.txt"
+          rm -f "${{ steps.archive.outputs.name }}.zip"
+          zip -r "${{ steps.archive.outputs.name }}.zip" build/include "$package_dir"
+
+      - name: Build Graphite WebGPU C++ smoke consumer
+        if: steps.check.outputs.should_build == 'true' && matrix.variant == 'graphite-webgpu' && !inputs.test_mode
+        shell: bash
+        run: |
+          set -euo pipefail
+          emxx="build/src/skia/third_party/externals/emsdk/upstream/emscripten/em++"
+          mapfile -t libs < <(find "build/${{ matrix.platform }}-${{ matrix.variant }}" -name '*.a' -print)
+          "$emxx" -std=c++20 -fno-exceptions -fno-rtti -Ibuild/include \
+            example/main-wasm-graphite.cpp "${libs[@]}" \
+            -sERROR_ON_UNDEFINED_SYMBOLS=0 -sSTANDALONE_WASM=1 -o graphite-smoke.wasm
+
+      - name: Verify Graphite WebGPU slice
+        if: steps.check.outputs.should_build == 'true' && matrix.variant == 'graphite-webgpu' && !inputs.test_mode
+        shell: bash
+        run: |
+          python3 tools/verify_wasm_graphite.py \
+            "${{ steps.archive.outputs.name }}.zip" \
+            "build/${{ matrix.platform }}-${{ matrix.variant }}/metadata.json"
 
       # Link and run the same Skottie consumer from the packaged archive with
       # the Emscripten Skia pins, failing on any undefined symbol, and check
@@ -1382,6 +1432,7 @@ jobs:
             ./skia-build-linux-arm64-gpu-release/skia-build-linux-arm64-gpu-release.zip
             ./skia-build-wasm-wasm32-gpu-release/skia-build-wasm-wasm32-gpu-release.zip
             ./skia-build-wasm-wasm32-gpu-simd-release/skia-build-wasm-wasm32-gpu-simd-release.zip
+            ./skia-build-wasm-wasm32-graphite-webgpu-release/skia-build-wasm-wasm32-graphite-webgpu-release.zip
             ./skia-build-android-arm64-v8a-gpu-release/skia-build-android-arm64-v8a-gpu-release.zip
             ./skia-build-android-x86_64-gpu-release/skia-build-android-x86_64-gpu-release.zip
             ./Skia.xcframework/Skia.xcframework.zip

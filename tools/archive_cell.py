@@ -42,7 +42,7 @@ def cell_for_archive(name: str) -> dict[str, object]:
     platform = match["platform"]
     variant = match["variant"]
     if (platform == "wasm" and variant not in ("gpu", "gpu-simd", "graphite-webgpu")) or (
-            platform != "wasm" and variant == "gpu-simd"):
+            platform != "wasm" and variant in ("gpu-simd", "graphite-webgpu")):
         raise ValueError(f"{name} names an unsupported {platform} variant")
     archs: list[str] = []
     if platform == "android":

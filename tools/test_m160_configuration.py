@@ -276,6 +276,7 @@ def write_bundle(directory, name, subjects):
 
 class WasmPublicationGateTests(unittest.TestCase):
     NAMES = (require_wasm_archives.SCALAR, require_wasm_archives.SIMD)
+    GRAPHITE = require_wasm_archives.GRAPHITE
 
     def stage(self, root, names, bundles):
         attestation = root / "att"
@@ -300,6 +301,18 @@ class WasmPublicationGateTests(unittest.TestCase):
                 attestation = self.stage(root, names, bundles)
                 self.assertEqual(not self.run_gate(160, root, attestation), ok)
 
+    def test_m161_requires_graphite_archive_and_bundle(self):
+        names = self.NAMES + (self.GRAPHITE,)
+        for staged, bundles, ok in (
+            (names, names, True),
+            (self.NAMES, self.NAMES, False),
+            (names, self.NAMES, False),
+        ):
+            with self.subTest(staged=staged, bundles=bundles), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                attestation = self.stage(root, staged, bundles)
+                self.assertEqual(not self.run_gate(161, root, attestation), ok)
+
     def test_a_bundle_for_other_bytes_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -313,16 +326,16 @@ class WasmPublicationGateTests(unittest.TestCase):
                 with self.subTest(name=name, kind=kind), tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
                     attestation = self.stage(root, self.NAMES, self.NAMES)
-                    self.assertEqual(self.run_gate(161, root, attestation), [])
+                    self.assertEqual(self.run_gate(160, root, attestation), [])
                     next((root / name / "provenance-assets").glob(f"*.{kind}.*")).unlink()
                     cli = [sys.executable, require_wasm_archives.__file__,
-                           "--milestone", "161", "--archives", str(root)]
+                           "--milestone", "160", "--archives", str(root)]
                     result = subprocess.run([*cli, "--attestation", str(attestation)],
                                             capture_output=True, text=True)
                     self.assertEqual(result.returncode, 1)
                     self.assertIn(f"{name}: expected one {kind} file, found 0 matches", result.stderr)
                     self.assertEqual(subprocess.run(cli, capture_output=True).returncode, 2)
-                    self.assertEqual(self.run_gate(161, root, None), [])
+                    self.assertEqual(self.run_gate(160, root, None), [])
 
     def test_release_refuses_records_outside_the_attestation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -331,7 +344,7 @@ class WasmPublicationGateTests(unittest.TestCase):
             for name in self.NAMES:
                 archive = root / name / f"{name}.zip"
                 write_bundle(attestation, name, {archive.name: sha256_file(archive)})
-            problems = self.run_gate(161, root, attestation)
+            problems = self.run_gate(160, root, attestation)
             self.assertEqual(len(problems), 4, problems)
             self.assertTrue(all("does not attest" in problem for problem in problems))
 
@@ -360,6 +373,7 @@ class WasmPublicationGateTests(unittest.TestCase):
         attest = workflow["jobs"]["attest-native"]
         self.assertIn("resolve-skia", attest["needs"])
         self.assertIn("M$MILESTONE requires", listing_script("attest-native"))
+        self.assertIn("skia-build-wasm-wasm32-graphite-webgpu-release", listing_script("attest-native"))
         steps = workflow["jobs"]["create-release"]["steps"]
         gate = next(i for i, s in enumerate(steps) if "require_wasm_archives.py" in s.get("run", ""))
         publish = next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("softprops/"))

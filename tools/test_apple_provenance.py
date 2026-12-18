@@ -628,7 +628,9 @@ class ArchiveCellTests(unittest.TestCase):
 
     def test_an_unknown_name_fails_closed(self):
         for name in ("other.zip", "skia-build-linux-riscv64-gpu-release.zip",
-                     "skia-build-ios-arm64-gpu-release.zip", "skia-build-mac-device-arm64-gpu-release.zip"):
+                     "skia-build-ios-arm64-gpu-release.zip", "skia-build-mac-device-arm64-gpu-release.zip",
+                     "skia-build-linux-arm64-graphite-webgpu-release.zip",
+                     "skia-build-mac-arm64-gpu-simd-release.zip"):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 archive_cell.cell_for_archive(name)
             self.assertTrue(archive_cell.cell_problems(name, {}, label="cell"))

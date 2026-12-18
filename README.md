@@ -266,16 +266,17 @@ must have identical bytes; changed archives are refused:
 gh workflow run build-skia.yml -f skia_branch=chrome/m158 -f release_tag=chrome/m158 -f platforms=linux
 ```
 
-### Provenance for Linux and Windows archives
+### Provenance for Linux, Windows and Wasm archives
 
-Linux and Windows archives publish the same records the Apple archives do, beside the archive and bound to its sha256 (the archive's bytes are unchanged):
+Linux, Windows and Wasm archives publish provenance records beside each ZIP. Each record binds to that ZIP's SHA-256.
 
 - `<archive>.legal-manifest.sha256-<digest>.json`: the exhaustive object-to-source-to-license inventory (`tools/write_legal_manifest.py`);
 - Linux: `<archive>.linux-toolchain.sha256-<digest>.json` (`tools/write_linux_toolchain_receipt.py`): the clang, `ar`, `ld`, glibc and libstdc++ release the build used, the base image, and the ELF machine and `.comment` string of every object;
 - Windows: `<archive>.msvc-toolchain.sha256-<digest>.json` (`tools/stage_windows_receipt.py`): the MSVC toolset and Windows SDK receipt that is also inside the archive, staged as its own asset after it is proven;
+- `<archive>.emsdk-toolchain.sha256-<digest>.json` records Skia's emsdk pin, the emcc and Clang versions, the Wasm compiler flags and the archive's SIMD setting.
 - `<archive>.provenance-attestation.sha256-<digest>.sigstore.json`: the Sigstore bundle of one `actions/attest-build-provenance` attestation over the archive, the manifest and the receipt, signed by the `attest-native` job (the Apple cells are signed by `attest-apple`). `gh attestation verify <archive> --repo danielraffel/skia-builder` verifies it.
 
-Each build job proves its records against its own archive (`--check`) before the artifact is uploaded, and a record that does not prove what it claims fails the job. A check compares the record's platform, architectures, configuration and variant with the cell the caller built (the receipts take `--arch`, `--configuration` and `--variant`; the legal manifest and Apple receipt read the cell from the archive's name), so a rehashed record cannot claim a different cell. The Linux and Windows x64/arm64 backfills (`platforms=linux`, `win-arm64`, `win-x64`) publish the records and the bundle with the archives.
+Each build job validates its records against its own archive before attestation. The Wasm release check requires both records for each archive and verifies that the bundle covers all three files. The Linux and Windows x64/arm64 backfills (`platforms=linux`, `win-arm64`, `win-x64`) publish the records and the bundle with the archives.
 
 Linux and Android archives are checked with `tools/check_linux_archive.py` before upload: no static library may reference PartitionAlloc's `RawPtrBackupRefImpl` without a definition, which is why the Linux and Android GN args set `skia_use_partition_alloc = false`. That line is the one difference between the Android GN args and Pulp's `tools/build-skia-android.sh`.
 

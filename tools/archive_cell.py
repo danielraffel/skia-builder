@@ -13,10 +13,10 @@ from __future__ import annotations
 import re
 
 NAME_RE = re.compile(
-    r"^skia-build-(?P<platform>mac|ios|visionos|linux|win|android)"
+    r"^skia-build-(?P<platform>mac|ios|visionos|linux|win|android|wasm)"
     r"(?:-(?P<target>device|simulator))?"
-    r"-(?P<archs>[a-z0-9_]+(?:-[a-z0-9_]+)*)"
-    r"-(?P<variant>[a-z0-9]+)-(?P<config>release|debug)\.zip$")
+    r"-(?P<archs>[a-z0-9_]+(?:-[a-z0-9_]+)*?)"
+    r"-(?P<variant>gpu-simd|[a-z0-9]+)-(?P<config>release|debug)\.zip$")
 ARCHS = {
     "mac": {"arm64", "x86_64"},
     "ios": {"arm64", "x86_64"},
@@ -24,6 +24,7 @@ ARCHS = {
     "linux": {"x64", "arm64"},
     "win": {"x64", "arm64", "arm64ec"},
     "android": {"arm64-v8a", "x86_64"},
+    "wasm": {"wasm32"},
 }
 # The universal mac cell builds both slices and lipos them together.
 EXPANSIONS = {("mac", "universal"): ["arm64", "x86_64"]}
@@ -39,6 +40,10 @@ def cell_for_archive(name: str) -> dict[str, object]:
     if not match:
         raise ValueError(f"{name} is not a skia-build-<platform>-...-<variant>-<config>.zip name")
     platform = match["platform"]
+    variant = match["variant"]
+    if (platform == "wasm" and variant not in ("gpu", "gpu-simd")) or (
+            platform != "wasm" and variant == "gpu-simd"):
+        raise ValueError(f"{name} names an unsupported {platform} variant")
     archs: list[str] = []
     if platform == "android":
         # An Android cell builds one ABI, and an ABI name such as arm64-v8a
@@ -56,7 +61,7 @@ def cell_for_archive(name: str) -> dict[str, object]:
     if platform not in ("ios", "visionos") and target:
         raise ValueError(f"{name}: {platform} has no {target} target")
     return {"platform": platform, "target": target, "architectures": sorted(archs),
-            "variant": match["variant"], "configuration": match["config"].capitalize()}
+            "variant": variant, "configuration": match["config"].capitalize()}
 
 
 def cell_problems(name: str, claimed: object, *, label: str) -> list[str]:

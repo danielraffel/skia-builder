@@ -152,6 +152,8 @@ class BuildGraph:
                  redistributed_roots: dict[str, Path] | None = None):
         self.source_root = Path(os.path.realpath(source_root))
         self.toolchain_roots = [Path(os.path.realpath(root)) for root in (toolchain_roots or [])]
+        self.nested_toolchain_roots = [root for root in self.toolchain_roots
+                                       if self.source_root in root.parents]
         # Sources that live inside a toolchain but are compiled into the
         # package (the NDK's cpufeatures).  Each is recorded under its label
         # with the license files of its own directory tree, and is checked
@@ -327,9 +329,16 @@ class BuildGraph:
                 return "."
             directory = directory.parent
 
+    def source_relative(self, path: Path) -> str | None:
+        rel = self._relative(path, self.source_root)
+        if rel is not None and any(self._relative(path, root) is not None
+                                   for root in self.nested_toolchain_roots):
+            return None
+        return rel
+
     def display_path(self, raw: str) -> str:
         path = Path(raw)
-        rel = self._relative(path, self.source_root)
+        rel = self.source_relative(path)
         if rel is not None:
             return f"source:{rel}"
         for arch, out_dir in sorted(self.out_dirs.items()):
@@ -359,7 +368,7 @@ class BuildGraph:
     def file_id(self, raw: str) -> str | None:
         """Record one input file; return its id, or None for a toolchain input."""
         path = Path(raw)
-        rel = self._relative(path, self.source_root)
+        rel = self.source_relative(path)
         if rel is not None:
             file_id = f"source:{rel}"
             if file_id not in self.files:
@@ -465,6 +474,7 @@ class BuildGraph:
             for library in libraries:
                 stem = library[3:] if library.startswith("lib") else library
                 stem = stem.rsplit(".", 1)[0]
+                output_name = library.removesuffix(".a") + ".wasm.a" if arch == "wasm32" else library
                 matched = None
                 for label in labels:
                     if label.rsplit(":", 1)[-1] != stem:
@@ -474,7 +484,7 @@ class BuildGraph:
                                               self.source_root).split()
                     except (OSError, subprocess.CalledProcessError):
                         continue
-                    if any(output.endswith("/" + library) for output in outputs):
+                    if any(output.endswith("/" + output_name) for output in outputs):
                         matched = label
                         break
                 if matched is None:

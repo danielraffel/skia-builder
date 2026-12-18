@@ -5,10 +5,13 @@
 #include "include/core/SkRect.h"
 #include "include/gpu/graphite/BackendTexture.h"
 #include "include/gpu/graphite/Context.h"
+#include "include/gpu/graphite/ContextOptions.h"
+#include "include/gpu/graphite/GraphiteTypes.h"
 #include "include/gpu/graphite/Recorder.h"
+#include "include/gpu/graphite/Recording.h"
 #include "include/gpu/graphite/Surface.h"
 #include "include/gpu/graphite/dawn/DawnBackendContext.h"
-#include "include/gpu/graphite/dawn/DawnGraphiteTypes.h"
+#include "include/gpu/graphite/dawn/DawnTypes.h"
 
 // Compile-only consumer smoke test. The browser supplies the WebGPU device
 // through emdawnwebgpu, so this lane deliberately does not launch a browser.

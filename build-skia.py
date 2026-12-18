@@ -1658,6 +1658,8 @@ skia_enable_svg = false
                 subprocess.run(["git", "apply", str(patch_file)], check=True)
                 colored_print(f"  Applied {patch_file.name} successfully.", Colors.OKGREEN)
             except subprocess.CalledProcessError as e:
+                if patch_file.name == "dawn_graphite_webgpu_emscripten.patch":
+                    raise
                 colored_print(f"  Warning: Failed to apply {patch_file.name}: {e}", Colors.WARNING)
 
         # Apply Python patch scripts (for complex patches that can't use git diff)

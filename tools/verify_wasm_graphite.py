@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import re
+import stat
 import subprocess
 import tempfile
 import zipfile
@@ -26,7 +27,20 @@ def symbols(archive: Path) -> str:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         with zipfile.ZipFile(archive) as bundle:
-            bundle.extractall(root)
+            root = root.resolve()
+            for info in bundle.infolist():
+                target = (root / info.filename).resolve()
+                if target != root and root not in target.parents:
+                    raise ValueError(f"archive member escapes extraction root: {info.filename}")
+                mode = (info.external_attr >> 16) & 0o170000
+                if mode == stat.S_IFLNK:
+                    raise ValueError(f"archive member is a symlink: {info.filename}")
+                if info.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with bundle.open(info) as source, target.open("wb") as destination:
+                    destination.write(source.read())
         libraries = sorted(root.rglob("*.a"))
         if not libraries:
             raise ValueError("archive contains no static libraries")

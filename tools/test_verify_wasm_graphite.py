@@ -75,6 +75,14 @@ class GraphiteVerifierTests(unittest.TestCase):
                 problems = verify_wasm_graphite.verify(archive, metadata)
             self.assertTrue(any("packaged metadata" in problem for problem in problems))
 
+    def test_symbol_extraction_rejects_path_traversal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "slice.zip"
+            with zipfile.ZipFile(archive, "w") as bundle:
+                bundle.writestr("../../outside.a", b"not an archive")
+            with self.assertRaisesRegex(ValueError, "escapes extraction root"):
+                verify_wasm_graphite.symbols(archive)
+
 
 if __name__ == "__main__":
     unittest.main()

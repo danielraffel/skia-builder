@@ -573,6 +573,9 @@ class ArchiveCellTests(unittest.TestCase):
                          "Debug")
         self.assertEqual(archive_cell.cell_for_archive("skia-build-linux-arm64-gpu-release.zip")["platform"],
                          "linux")
+        self.assertEqual(archive_cell.cell_for_archive(
+            "skia-build-wasm-wasm32-graphite-webgpu-release.zip")["variant"],
+            "graphite-webgpu")
 
     def test_every_derived_field_is_compared(self):
         name = "skia-build-ios-simulator-arm64-x86_64-gpu-release.zip"

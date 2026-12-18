@@ -654,6 +654,12 @@ class SkiaBuildScript:
         else:  # Windows
             return BASE_DIR / f"win{variant_suffix}" / "lib"
 
+    def libraries_for_variant(self):
+        """Return only the Ninja/package libraries enabled by this variant."""
+        if self.variant == "graphite-webgpu":
+            return ["libskia.a"]
+        return LIBS[self.platform]
+
     def setup_depot_tools(self):
         if not DEPOT_TOOLS_PATH.exists():
             subprocess.run(["git", "clone", DEPOT_TOOLS_URL, str(DEPOT_TOOLS_PATH)], check=True)
@@ -782,6 +788,11 @@ skia_use_webgl = false
 skia_use_gl = false
 skia_use_vulkan = false
 skia_use_metal = false
+skia_use_expat = false
+skia_enable_skottie = false
+skia_enable_skparagraph = false
+skia_enable_paragraph = false
+skia_enable_svg = false
 """
         if self.variant == "gpu-simd":
             gn_args += "skia_wasm_simd = true\n"
@@ -973,7 +984,7 @@ skia_use_metal = false
         output_dir = TMP_DIR / f"{self.platform}_{self.config}_{arch}_{self.variant}"
         
         # Get the list of libraries for the current platform
-        libs_to_build = [self.get_ninja_target_name(lib) for lib in LIBS[self.platform]]
+        libs_to_build = [self.get_ninja_target_name(lib) for lib in self.libraries_for_variant()]
         
         # Construct the ninja command with all library targets
         ninja_command = ["ninja", "-C", str(output_dir)] + libs_to_build
@@ -1026,7 +1037,7 @@ skia_use_metal = false
         dest_dir.mkdir(parents=True, exist_ok=True)
 
         # Copy the libraries
-        for lib in LIBS[self.platform]:
+        for lib in self.libraries_for_variant():
             src_file = src_dir / self.get_built_library_name(lib)
             dest_file = dest_dir / lib
             if src_file.exists():
@@ -1503,6 +1514,11 @@ skia_use_webgpu = true
 skia_use_webgl = false
 skia_use_gl = false
 skia_use_vulkan = false
+skia_use_expat = false
+skia_enable_skottie = false
+skia_enable_skparagraph = false
+skia_enable_paragraph = false
+skia_enable_svg = false
 """
         if self.variant == "gpu-simd":
             gn_args += "skia_wasm_simd = true\n"

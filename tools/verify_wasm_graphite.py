@@ -19,6 +19,7 @@ FORBIDDEN = (
     ("WebGL", re.compile(r"\bWebGL[A-Za-z0-9_]*", re.IGNORECASE)),
 )
 REQUIRED = ("graphite", "Dawn", "webgpu")
+METADATA_PATH = "build/wasm-graphite-webgpu/metadata.json"
 
 
 def symbols(archive: Path) -> str:
@@ -49,14 +50,26 @@ def verify(archive: Path, metadata: Path) -> list[str]:
         if args.get(key) != expected:
             problems.append(f"metadata gn_args {key} must be {expected!r}")
     patch_entries = data.get("patches", [])
-    if len(patch_entries) != 1:
-        problems.append("metadata must name exactly one DawnCaps patch")
-    else:
-        patch_name = patch_entries[0].get("file")
-        expected_digest = patch_entries[0].get("sha256")
-        with zipfile.ZipFile(archive) as bundle:
-            names = set(bundle.namelist())
-            candidates = [name for name in names if name.endswith("/" + str(patch_name)) or name == patch_name]
+    with zipfile.ZipFile(archive) as bundle:
+        names = bundle.namelist()
+        metadata_entries = [name for name in names if name == METADATA_PATH]
+        if len(metadata_entries) != 1:
+            problems.append(f"archive must contain exactly one packaged metadata file at {METADATA_PATH}")
+        else:
+            try:
+                packaged = json.loads(bundle.read(METADATA_PATH))
+            except (json.JSONDecodeError, UnicodeDecodeError) as error:
+                problems.append(f"packaged metadata is not valid JSON: {error}")
+            else:
+                if packaged != data:
+                    problems.append("packaged metadata does not match the supplied metadata")
+        if len(patch_entries) != 1:
+            problems.append("metadata must name exactly one DawnCaps patch")
+        else:
+            patch_name = patch_entries[0].get("file")
+            expected_digest = patch_entries[0].get("sha256")
+            candidates = [name for name in names
+                          if name.endswith("/" + str(patch_name)) or name == patch_name]
             if len(candidates) != 1:
                 problems.append("archive does not contain the metadata patch")
             else:

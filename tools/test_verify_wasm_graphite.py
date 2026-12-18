@@ -28,6 +28,7 @@ class GraphiteVerifierTests(unittest.TestCase):
             archive = root / "slice.zip"
             with zipfile.ZipFile(archive, "w") as bundle:
                 bundle.writestr("caps.patch", b"patch")
+                bundle.writestr(verify_wasm_graphite.METADATA_PATH, metadata.read_bytes())
             with patch.object(verify_wasm_graphite, "symbols", return_value="graphite Dawn webgpu"):
                 self.assertEqual(verify_wasm_graphite.verify(archive, metadata), [])
             with patch.object(verify_wasm_graphite, "symbols", return_value="graphite Dawn webgpu GrGL"):
@@ -40,6 +41,7 @@ class GraphiteVerifierTests(unittest.TestCase):
             archive = root / "slice.zip"
             with zipfile.ZipFile(archive, "w") as bundle:
                 bundle.writestr("caps.patch", b"patch")
+                bundle.writestr(verify_wasm_graphite.METADATA_PATH, metadata.read_bytes())
             with patch.object(verify_wasm_graphite, "symbols", return_value="graphite Dawn webgpu"):
                 self.assertTrue(verify_wasm_graphite.verify(archive, metadata))
 
@@ -50,6 +52,7 @@ class GraphiteVerifierTests(unittest.TestCase):
             archive = root / "slice.zip"
             with zipfile.ZipFile(archive, "w") as bundle:
                 bundle.writestr("caps.patch", b"patch")
+                bundle.writestr(verify_wasm_graphite.METADATA_PATH, metadata.read_bytes())
             with patch.object(verify_wasm_graphite, "symbols",
                               return_value="graphite Dawn webgpu drawTriangles"):
                 self.assertEqual(verify_wasm_graphite.verify(archive, metadata), [])
@@ -59,6 +62,18 @@ class GraphiteVerifierTests(unittest.TestCase):
         self.assertEqual(effective_graphite_args(text)["target_cpu"], "wasm")
         with self.assertRaisesRegex(ValueError, "skia_use_gl"):
             effective_graphite_args(text.replace("skia_use_gl = false", "skia_use_gl = true"))
+
+    def test_archive_requires_packaged_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            metadata = self.metadata(root)
+            archive = root / "slice.zip"
+            with zipfile.ZipFile(archive, "w") as bundle:
+                bundle.writestr("caps.patch", b"patch")
+            with patch.object(verify_wasm_graphite, "symbols",
+                              return_value="graphite Dawn webgpu"):
+                problems = verify_wasm_graphite.verify(archive, metadata)
+            self.assertTrue(any("packaged metadata" in problem for problem in problems))
 
 
 if __name__ == "__main__":

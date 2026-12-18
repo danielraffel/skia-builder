@@ -182,6 +182,25 @@ class BuildConfigurationTests(unittest.TestCase):
         summary = script.generate_gn_args_summary("wasm32")
         self.assertEqual(summary.count("extra_cflags = "), 1)
         self.assertEqual(summary.count("extra_cflags_cc = "), 1)
+        values = {
+            line.split(" = ", 1)[0]: line.split(" = ", 1)[1]
+            for line in summary.splitlines() if " = " in line and not line.startswith("For ")
+        }
+        for key, value in {
+            "skia_enable_skottie": "false",
+            "skia_enable_skparagraph": "false",
+            "skia_enable_svg": "false",
+            "skia_use_expat": "false",
+        }.items():
+            self.assertEqual(values[key], value)
+
+    def test_graphite_ninja_targets_skip_disabled_modules(self):
+        script = build_skia.SkiaBuildScript()
+        script.platform, script.variant = "wasm", "graphite-webgpu"
+        with patch.object(build_skia, "TMP_DIR", Path("build/tmp")), \
+                patch.object(build_skia.subprocess, "run") as run:
+            script.build_skia("wasm32")
+        self.assertEqual(run.call_args.args[0][-1], "libskia.wasm.a")
 
 
 class WorkflowConfigurationTests(unittest.TestCase):

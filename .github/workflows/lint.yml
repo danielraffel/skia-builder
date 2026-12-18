@@ -22,6 +22,8 @@ on:
       - 'tools/test_m160_configuration.py'
       - 'tools/check_wasm_package.py'
       - 'tools/require_wasm_archives.py'
+      - 'tools/write_emsdk_toolchain_receipt.py'
+      - 'tools/test_wasm_provenance.py'
       - 'build-skia.py'
       - 'tools/skia_release_lock.py'
       - 'tools/test_skia_release_lock.py'
@@ -108,9 +110,10 @@ jobs:
       # Catches the chrome/m150 regression: a lane built but never released.
       - run: python3 tools/check_release_coverage.py
       - run: python3 tools/test_m160_configuration.py
+      - run: sudo apt-get install -y -qq ninja-build
       # The link-and-run cases need a real Emscripten; they must run here,
       # never skip.  emsdk is pinned to the 4.0.9 commit.
-      - name: Test the Wasm package check against a real Emscripten
+      - name: Test Wasm packages and provenance with Emscripten
         env:
           WASM_TESTS_REQUIRE_EMCC: '1'
         run: |
@@ -122,6 +125,7 @@ jobs:
           "$RUNNER_TEMP/emsdk/emsdk" activate 4.0.9
           source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
           python3 tools/test_wasm_package.py
+          python3 tools/test_wasm_provenance.py
       - run: python3 patches/test_apply_dawn_macos_msl_version.py
       - run: python3 patches/test_apply_dawn_ios_visionos.py
       - run: python3 patches/test_apply_dawn_windows_arm64_vector_stl.py
@@ -139,7 +143,6 @@ jobs:
       - run: python3 tools/test_check_linux_archive.py
       # Apple archives publish a legal manifest and toolchain receipt beside
       # them. The manifest test builds a small tree with real ninja.
-      - run: sudo apt-get install -y -qq ninja-build
       - run: python3 tools/test_apple_provenance.py
       - run: python3 tools/test_rebind_workflow.py
       - run: python3 tools/test_prepare_apple_publication.py

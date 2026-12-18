@@ -32,7 +32,8 @@ def make_cell(root: Path, name: str) -> None:
     (root / f"{name}.zip").write_bytes(b"archive " + name.encode())
     (root / "provenance-assets").mkdir()
     (root / "provenance-assets" / f"{name}.legal-manifest.sha256-aa.json").write_text("{}\n")
-    (root / "provenance-assets" / f"{name}.apple-toolchain.sha256-bb.json").write_text("{}\n")
+    toolchain = "emsdk" if name.startswith("skia-build-wasm-") else "apple"
+    (root / "provenance-assets" / f"{name}.{toolchain}-toolchain.sha256-bb.json").write_text("{}\n")
 
 
 class AttestSubjectsTest(unittest.TestCase):
@@ -82,7 +83,7 @@ class AttestSubjectsTest(unittest.TestCase):
             self.assertIn("unrecognised cells/ layout", run.stdout)
 
     def test_a_lone_non_apple_cell_reports_absent(self) -> None:
-        # A single-platform Windows, Linux or wasm dispatch unpacks one zip and no records.
+        # A single matching artifact unpacks directly into the download path.
         with tempfile.TemporaryDirectory() as temporary:
             work = Path(temporary)
             (work / "cells").mkdir()
@@ -193,17 +194,20 @@ class AttestNativeSubjectsTest(AttestSubjectsTest):
                     (root / f"{name}.zip").write_bytes(b"archive")
                     run = self.failing_listing(work)
                     self.assertNotEqual(run.returncode, 0)
-                    self.assertIn("never published unattested", run.stdout)
+                    self.assertIn("requires provenance records for attestation", run.stdout)
 
-    def test_a_wasm_archive_without_records_is_still_attested(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            work = Path(temporary)
-            (work / "cells").mkdir()
-            (work / "cells" / "skia-build-wasm-wasm32-gpu-release.zip").write_bytes(b"wasm")
-            output, subjects, cells = self.run_listing(work)
-            self.assertIn("present=true", output)
-            self.assertIn("skia-build-wasm-wasm32-gpu-release.zip", subjects)
-            self.assertEqual(cells.split(), ["skia-build-wasm-wasm32-gpu-release"])
+    def test_wasm_attestation_refuses_either_missing_record(self) -> None:
+        for kind in ("legal-manifest", "emsdk-toolchain"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temporary:
+                work = Path(temporary)
+                name = "skia-build-wasm-wasm32-gpu-release"
+                cell = work / "cells"
+                make_cell(cell, name)
+                records = cell / "provenance-assets"
+                next(records.glob(f"*.{kind}.*")).unlink()
+                result = self.failing_listing(work)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"requires one {kind} file", result.stdout)
 
     def test_a_lone_apple_cell_reports_absent(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

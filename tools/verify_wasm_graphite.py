@@ -5,12 +5,19 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import subprocess
 import tempfile
 import zipfile
 from pathlib import Path
 
-FORBIDDEN = ("GrDirectContext", "GrGL", "ganesh", "GLES", "WebGL")
+FORBIDDEN = (
+    ("GrDirectContext", re.compile(r"\bGrDirectContext[A-Za-z0-9_]*", re.IGNORECASE)),
+    ("GrGL", re.compile(r"\bGrGL[A-Za-z0-9_]*", re.IGNORECASE)),
+    ("ganesh", re.compile(r"\bganesh\b", re.IGNORECASE)),
+    ("GLES", re.compile(r"\bGLES[A-Za-z0-9_]*", re.IGNORECASE)),
+    ("WebGL", re.compile(r"\bWebGL[A-Za-z0-9_]*", re.IGNORECASE)),
+)
 REQUIRED = ("graphite", "Dawn", "webgpu")
 
 
@@ -60,7 +67,7 @@ def verify(archive: Path, metadata: Path) -> list[str]:
     missing = [name for name in REQUIRED if name.lower() not in text.lower()]
     if missing:
         problems.append("missing required symbols: " + ", ".join(missing))
-    found = [name for name in FORBIDDEN if name.lower() in text.lower()]
+    found = [name for name, pattern in FORBIDDEN if pattern.search(text)]
     if found:
         problems.append("forbidden Ganesh/GL symbols: " + ", ".join(found))
     return problems

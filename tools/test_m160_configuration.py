@@ -176,6 +176,13 @@ class BuildConfigurationTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "requires Skia M160"):
                     script.configure_skia()
 
+    def test_graphite_gn_summary_assigns_extra_flags_once(self):
+        script = build_skia.SkiaBuildScript()
+        script.platform, script.variant = "wasm", "graphite-webgpu"
+        summary = script.generate_gn_args_summary("wasm32")
+        self.assertEqual(summary.count("extra_cflags = "), 1)
+        self.assertEqual(summary.count("extra_cflags_cc = "), 1)
+
 
 class WorkflowConfigurationTests(unittest.TestCase):
     def test_m160_adds_a_published_simd_cell_beside_scalar(self):

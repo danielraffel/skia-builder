@@ -561,7 +561,8 @@ jobs:
           mapfile -t libs < <(find "build/${{ matrix.platform }}-${{ matrix.variant }}" -name '*.a' -print)
           "$emxx" -std=c++20 -fno-exceptions -fno-rtti -Ibuild/include \
             example/main-wasm-graphite.cpp "${libs[@]}" \
-            -sERROR_ON_UNDEFINED_SYMBOLS=1 -sSTANDALONE_WASM=1 -o graphite-smoke.wasm
+            --use-port=emdawnwebgpu -sERROR_ON_UNDEFINED_SYMBOLS=1 \
+            -sSTANDALONE_WASM=1 -o graphite-smoke.wasm
 
       - name: Verify Graphite WebGPU slice
         if: steps.check.outputs.should_build == 'true' && matrix.variant == 'graphite-webgpu' && !inputs.test_mode

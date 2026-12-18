@@ -782,8 +782,6 @@ skia_use_webgl = false
 skia_use_gl = false
 skia_use_vulkan = false
 skia_use_metal = false
-extra_cflags = ["-fno-exceptions", "-fno-rtti"]
-extra_cflags_cc = ["-fno-exceptions", "-fno-rtti"]
 """
         if self.variant == "gpu-simd":
             gn_args += "skia_wasm_simd = true\n"
@@ -1505,8 +1503,6 @@ skia_use_webgpu = true
 skia_use_webgl = false
 skia_use_gl = false
 skia_use_vulkan = false
-extra_cflags = ["-fno-exceptions", "-fno-rtti"]
-extra_cflags_cc = ["-fno-exceptions", "-fno-rtti"]
 """
         if self.variant == "gpu-simd":
             gn_args += "skia_wasm_simd = true\n"

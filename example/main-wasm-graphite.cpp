@@ -1,5 +1,6 @@
 #include <webgpu/webgpu_cpp.h>
 
+#include "include/core/SkPaint.h"
 #include "include/core/SkColor.h"
 #include "include/core/SkRect.h"
 #include "include/gpu/graphite/BackendTexture.h"
@@ -22,5 +23,5 @@ int main() {
     auto paint = SkPaint(SkColors::kRed);
     auto rect = SkRect::MakeWH(32, 32);
     auto recording = recorder->snap();
-    return (recording && rect.width() > 0 && paint.getColor() == SkColors::kRed) ? 0 : 4;
+    return (recording && rect.width() > 0 && paint.getColor4f() == SkColors::kRed) ? 0 : 4;
 }

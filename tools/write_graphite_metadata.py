@@ -5,11 +5,50 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 from pathlib import Path
+
+
+EXPECTED_GN_ARGS = {
+    "skia_enable_graphite": True,
+    "skia_enable_ganesh": False,
+    "skia_use_dawn": True,
+    "skia_use_webgpu": True,
+    "skia_use_webgl": False,
+    "skia_use_gl": False,
+    "skia_use_vulkan": False,
+    "target_os": "wasm",
+    "target_cpu": "wasm",
+}
 
 
 def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def parse_gn_args(text: str) -> dict[str, object]:
+    """Parse scalar GN assignments from the effective build summary."""
+    values: dict[str, object] = {}
+    for line in text.splitlines():
+        match = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(true|false|\"[^\"]*\")\s*$", line)
+        if not match:
+            continue
+        key, value = match.groups()
+        values[key] = value == "true" if value in ("true", "false") else value[1:-1]
+    return values
+
+
+def effective_graphite_args(text: str) -> dict[str, object]:
+    values = parse_gn_args(text)
+    mismatches = [
+        f"{key}={values.get(key)!r}, expected {expected!r}"
+        for key, expected in EXPECTED_GN_ARGS.items()
+        if values.get(key) != expected
+    ]
+    if mismatches:
+        raise ValueError("GN summary is not an exclusive Graphite WebGPU configuration: "
+                         + "; ".join(mismatches))
+    return {key: values[key] for key in EXPECTED_GN_ARGS}
 
 
 def main() -> int:
@@ -23,6 +62,11 @@ def main() -> int:
     parser.add_argument("--gn-args-file", type=Path, required=True)
     args = parser.parse_args()
     patch = args.patch.resolve()
+    effective_args_text = args.gn_args_file.read_text(encoding="utf-8")
+    try:
+        effective_args = effective_graphite_args(effective_args_text)
+    except ValueError as error:
+        parser.error(str(error))
     payload = {
         "schema": 1,
         "skia": {"commit": args.skia_commit, "milestone": args.milestone},
@@ -32,18 +76,7 @@ def main() -> int:
         "backend": "graphite-webgpu",
         "patched": True,
         "patches": [{"file": patch.name, "sha256": digest(patch)}],
-        "gn_args": {
-            "skia_enable_graphite": True,
-            "skia_enable_ganesh": False,
-            "skia_use_dawn": True,
-            "skia_use_webgpu": True,
-            "skia_use_webgl": False,
-            "skia_use_gl": False,
-            "skia_use_vulkan": False,
-            "target_os": "wasm",
-            "target_cpu": "wasm",
-            "effective_text": args.gn_args_file.read_text(encoding="utf-8"),
-        },
+        "gn_args": {**effective_args, "effective_text": effective_args_text},
         "compile_flags": ["-fno-exceptions", "-fno-rtti"],
         "defines": ["__EMSCRIPTEN__"],
         "asyncify": False,

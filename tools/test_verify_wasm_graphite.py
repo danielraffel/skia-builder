@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import verify_wasm_graphite
+from write_graphite_metadata import effective_graphite_args
 
 
 class GraphiteVerifierTests(unittest.TestCase):
@@ -41,6 +42,23 @@ class GraphiteVerifierTests(unittest.TestCase):
                 bundle.writestr("caps.patch", b"patch")
             with patch.object(verify_wasm_graphite, "symbols", return_value="graphite Dawn webgpu"):
                 self.assertTrue(verify_wasm_graphite.verify(archive, metadata))
+
+    def test_symbol_filter_does_not_reject_triangle_names(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            metadata = self.metadata(root)
+            archive = root / "slice.zip"
+            with zipfile.ZipFile(archive, "w") as bundle:
+                bundle.writestr("caps.patch", b"patch")
+            with patch.object(verify_wasm_graphite, "symbols",
+                              return_value="graphite Dawn webgpu drawTriangles"):
+                self.assertEqual(verify_wasm_graphite.verify(archive, metadata), [])
+
+    def test_metadata_requires_effective_graphite_gn_configuration(self):
+        text = """For wasm32:\n        skia_enable_graphite = true\n        skia_enable_ganesh = false\n        skia_use_dawn = true\n        skia_use_webgpu = true\n        skia_use_webgl = false\n        skia_use_gl = false\n        skia_use_vulkan = false\n        target_os = \"wasm\"\n        target_cpu = \"wasm\"\n"""
+        self.assertEqual(effective_graphite_args(text)["target_cpu"], "wasm")
+        with self.assertRaisesRegex(ValueError, "skia_use_gl"):
+            effective_graphite_args(text.replace("skia_use_gl = false", "skia_use_gl = true"))
 
 
 if __name__ == "__main__":

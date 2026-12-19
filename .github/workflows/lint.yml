@@ -24,6 +24,8 @@ on:
       - 'tools/require_wasm_archives.py'
       - 'tools/write_emsdk_toolchain_receipt.py'
       - 'tools/test_wasm_provenance.py'
+      - 'tools/verify_wasm_graphite.py'
+      - 'tools/test_verify_wasm_graphite.py'
       - 'build-skia.py'
       - 'tools/skia_release_lock.py'
       - 'tools/test_skia_release_lock.py'
@@ -112,6 +114,7 @@ jobs:
       # Catches the chrome/m150 regression: a lane built but never released.
       - run: python3 tools/check_release_coverage.py
       - run: python3 tools/test_m160_configuration.py
+      - run: python3 tools/test_verify_wasm_graphite.py
       - run: sudo apt-get install -y -qq ninja-build
       # The link-and-run cases need a real Emscripten; they must run here,
       # never skip.  emsdk is pinned to the 4.0.9 commit.

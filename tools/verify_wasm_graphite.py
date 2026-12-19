@@ -13,13 +13,20 @@ import zipfile
 from pathlib import Path
 
 FORBIDDEN = (
-    ("GrDirectContext", re.compile(r"\bGrDirectContext[A-Za-z0-9_]*", re.IGNORECASE)),
+    # Shared SkImage and SkMesh APIs retain GrDirectContext* parameters in CPU builds.
+    ("GrDirectContext", re.compile(
+        r"\b(?:GrDirectContext::|(?:vtable|typeinfo(?: name)?) for GrDirectContext\b)"
+    )),
     ("GrGL", re.compile(r"\bGrGL[A-Za-z0-9_]*", re.IGNORECASE)),
     ("ganesh", re.compile(r"\bganesh\b", re.IGNORECASE)),
     ("GLES", re.compile(r"\bGLES[A-Za-z0-9_]*", re.IGNORECASE)),
     ("WebGL", re.compile(r"\bWebGL[A-Za-z0-9_]*", re.IGNORECASE)),
 )
-REQUIRED = ("graphite", "Dawn", "webgpu")
+REQUIRED = {
+    "graphite": re.compile(r"\bskgpu::graphite::"),
+    "Dawn": re.compile(r"\bskgpu::graphite::ContextFactory::MakeDawn\("),
+    "webgpu": re.compile(r"^\s+U wgpu[A-Z][A-Za-z0-9_]+$", re.MULTILINE),
+}
 METADATA_PATH = "build/wasm-graphite-webgpu/metadata.json"
 
 
@@ -91,7 +98,7 @@ def verify(archive: Path, metadata: Path) -> list[str]:
                 if actual != expected_digest:
                     problems.append("archive patch digest does not match metadata")
     text = symbols(archive)
-    missing = [name for name in REQUIRED if name.lower() not in text.lower()]
+    missing = [name for name, pattern in REQUIRED.items() if not pattern.search(text)]
     if missing:
         problems.append("missing required symbols: " + ", ".join(missing))
     found = [name for name, pattern in FORBIDDEN if pattern.search(text)]

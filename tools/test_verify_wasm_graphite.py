@@ -10,6 +10,13 @@ import verify_wasm_graphite
 from write_graphite_metadata import effective_graphite_args
 
 
+GRAPHITE_SYMBOLS = (
+    "00000001 T skgpu::graphite::ContextFactory::MakeDawn("
+    "skgpu::graphite::DawnBackendContext const&, skgpu::graphite::ContextOptions const&)\n"
+    "         U wgpuDeviceCreateBuffer\n"
+)
+
+
 class GraphiteVerifierTests(unittest.TestCase):
     def metadata(self, root, **changes):
         value = {"backend": "graphite-webgpu", "patched": True, "gn_args": {
@@ -29,10 +36,22 @@ class GraphiteVerifierTests(unittest.TestCase):
             with zipfile.ZipFile(archive, "w") as bundle:
                 bundle.writestr("caps.patch", b"patch")
                 bundle.writestr(verify_wasm_graphite.METADATA_PATH, metadata.read_bytes())
-            with patch.object(verify_wasm_graphite, "symbols", return_value="graphite Dawn webgpu"):
+            common_api = (
+                "000000b8 T SkImage::readPixels(GrDirectContext*, SkImageInfo const&, "
+                "void*, unsigned long, int, int, SkImage::CachingHint) const"
+            )
+            with patch.object(verify_wasm_graphite, "symbols", return_value=GRAPHITE_SYMBOLS + common_api):
                 self.assertEqual(verify_wasm_graphite.verify(archive, metadata), [])
-            with patch.object(verify_wasm_graphite, "symbols", return_value="graphite Dawn webgpu GrGL"):
-                self.assertTrue(verify_wasm_graphite.verify(archive, metadata))
+            for label, symbol in (("GrDirectContext", "GrDirectContext::flushAndSubmit()"),
+                                  ("GrGL", "GrGLGpu::make()")):
+                listing = GRAPHITE_SYMBOLS + f"00000001 T {symbol}"
+                with self.subTest(symbol=symbol), patch.object(verify_wasm_graphite, "symbols", return_value=listing):
+                    problems = verify_wasm_graphite.verify(archive, metadata)
+                    self.assertIn(f"forbidden Ganesh/GL symbols: {label}", problems)
+            without_import = GRAPHITE_SYMBOLS.splitlines()[0]
+            with patch.object(verify_wasm_graphite, "symbols", return_value=without_import):
+                problems = verify_wasm_graphite.verify(archive, metadata)
+                self.assertIn("missing required symbols: webgpu", problems)
 
     def test_metadata_requires_graphite_only_flags(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -42,7 +61,7 @@ class GraphiteVerifierTests(unittest.TestCase):
             with zipfile.ZipFile(archive, "w") as bundle:
                 bundle.writestr("caps.patch", b"patch")
                 bundle.writestr(verify_wasm_graphite.METADATA_PATH, metadata.read_bytes())
-            with patch.object(verify_wasm_graphite, "symbols", return_value="graphite Dawn webgpu"):
+            with patch.object(verify_wasm_graphite, "symbols", return_value=GRAPHITE_SYMBOLS):
                 self.assertTrue(verify_wasm_graphite.verify(archive, metadata))
 
     def test_symbol_filter_does_not_reject_triangle_names(self):
@@ -54,7 +73,7 @@ class GraphiteVerifierTests(unittest.TestCase):
                 bundle.writestr("caps.patch", b"patch")
                 bundle.writestr(verify_wasm_graphite.METADATA_PATH, metadata.read_bytes())
             with patch.object(verify_wasm_graphite, "symbols",
-                              return_value="graphite Dawn webgpu drawTriangles"):
+                              return_value=GRAPHITE_SYMBOLS + "00000001 T drawTriangles()"):
                 self.assertEqual(verify_wasm_graphite.verify(archive, metadata), [])
 
     def test_metadata_requires_effective_graphite_gn_configuration(self):
@@ -71,7 +90,7 @@ class GraphiteVerifierTests(unittest.TestCase):
             with zipfile.ZipFile(archive, "w") as bundle:
                 bundle.writestr("caps.patch", b"patch")
             with patch.object(verify_wasm_graphite, "symbols",
-                              return_value="graphite Dawn webgpu"):
+                              return_value=GRAPHITE_SYMBOLS):
                 problems = verify_wasm_graphite.verify(archive, metadata)
             self.assertTrue(any("packaged metadata" in problem for problem in problems))
 

@@ -29,10 +29,16 @@ concurrency:
 
 jobs:
   check:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    permissions:
+      actions: write
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
       - name: Check for Skia update
         id: check
@@ -43,8 +49,20 @@ jobs:
         shell: bash
         run: bash .github/scripts/check-skia-update.sh
 
+      - name: Check prior build attempts
+        if: steps.check.outputs.should_dispatch == 'true'
+        id: prior
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SKIA_BRANCH: ${{ steps.check.outputs.skia_branch }}
+        run: |
+          set -euo pipefail
+          decision="$(python3 tools/milestone_release.py watch "$SKIA_BRANCH")"
+          echo "$decision"
+          printf 'decision=%s\n' "$decision" >> "$GITHUB_OUTPUT"
+
       - name: Dispatch build
-        if: steps.check.outputs.should_dispatch == 'true' && !inputs.dry_run
+        if: steps.prior.outputs.decision == 'build' && !inputs.dry_run
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SKIA_BRANCH: ${{ steps.check.outputs.skia_branch }}
@@ -63,7 +81,7 @@ jobs:
           echo "Dispatched Build Skia for ${SKIA_BRANCH}."
 
       - name: Report dry run
-        if: steps.check.outputs.should_dispatch == 'true' && inputs.dry_run
+        if: steps.prior.outputs.decision == 'build' && inputs.dry_run
         env:
           SKIA_BRANCH: ${{ steps.check.outputs.skia_branch }}
         shell: bash
@@ -74,7 +92,7 @@ jobs:
         env:
           SKIA_BRANCH: ${{ steps.check.outputs.skia_branch }}
           RELEASE_EXISTS: ${{ steps.check.outputs.release_exists }}
-          SHOULD_DISPATCH: ${{ steps.check.outputs.should_dispatch }}
+          DECISION: ${{ steps.prior.outputs.decision }}
           DRY_RUN: ${{ inputs.dry_run || false }}
         shell: bash
         run: |
@@ -83,9 +101,9 @@ jobs:
             echo
             echo "- Latest upstream branch: \`${SKIA_BRANCH}\`"
             echo "- Existing release: \`${RELEASE_EXISTS}\`"
-            echo "- Should dispatch: \`${SHOULD_DISPATCH}\`"
+            echo "- Build decision: \`${DECISION:-no build requested}\`"
             echo "- Dry run: \`${DRY_RUN}\`"
-            if [ "$SHOULD_DISPATCH" != "true" ]; then
+            if [ "${DECISION:-no build requested}" != "build" ]; then
               echo "- Result: no build dispatched"
             elif [ "$DRY_RUN" = "true" ]; then
               echo "- Result: build would be dispatched"
@@ -105,6 +123,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
       - name: Reconcile exact matched V8 release links
         env:

@@ -104,7 +104,7 @@ class MatchedV8LinkTests(unittest.TestCase):
         del release["assets"][0]["data"]["manifests"][0]["consumer_defines"]
         self.assertEqual(mvl.plan_updates([skia_release(153)], [release]), [])
 
-    def test_newest_complete_release_wins_over_history_and_incomplete_newest(self):
+    def test_ambiguous_provisional_legacy_link_stays_pending(self):
         old = v8_release(153, revision="1" * 12, published="2026-08-02T00:00:00Z")
         newest_complete = v8_release(
             153, version="15.3.77.1", revision="2" * 12,
@@ -115,7 +115,7 @@ class MatchedV8LinkTests(unittest.TestCase):
             published="2026-08-04T00:00:00Z", complete=False,
         )
         updates = mvl.plan_updates([skia_release(153)], [old, incomplete, newest_complete])
-        self.assertEqual(updates[0]["v8_tag"], newest_complete["tag_name"])
+        self.assertEqual(updates, [])
 
     def test_draft_prerelease_and_noncanonical_tags_are_ignored(self):
         draft = v8_release(153)
@@ -129,17 +129,14 @@ class MatchedV8LinkTests(unittest.TestCase):
             [],
         )
 
-    def test_old_reconciled_direct_link_advances_and_then_is_idempotent(self):
+    def test_old_reconciled_direct_link_stays_pinned(self):
         old = v8_release(153, revision="1" * 12, published="2026-08-02T00:00:00Z")
         new = v8_release(
             153, version="15.3.77.1", revision="2" * 12,
             published="2026-08-03T00:00:00Z",
         )
         body = mvl._exact_line(153, old["tag_name"]) + "\nrest\n"
-        updates = mvl.plan_updates([skia_release(153, body)], [old, new])
-        self.assertEqual(updates[0]["v8_tag"], new["tag_name"])
-        reconciled = skia_release(153, updates[0]["body"])
-        self.assertEqual(mvl.plan_updates([reconciled], [old, new]), [])
+        self.assertEqual(mvl.plan_updates([skia_release(153, body)], [old, new]), [])
 
     def test_unowned_release_text_is_not_rewritten(self):
         bodies = [
@@ -176,13 +173,58 @@ class MatchedV8LinkTests(unittest.TestCase):
     def test_live_mode_patches_only_the_skia_release_body(
         self, list_releases, gh_json, load_asset_json
     ):
-        list_releases.side_effect = [[skia_release(153)], [v8_release(153)]]
+        skia = skia_release(153)
+        current = dict(skia, body=skia["body"] + "New text.\n")
+        v8 = v8_release(153)
+        endpoint = "repos/owner/skia/releases/153"
+        reconciled = mvl.updated_body(current["body"], 153, v8["tag_name"])
+        list_releases.side_effect = [[skia], [v8], [v8]]
+        gh_json.side_effect = [current, dict(current, body=reconciled)]
         updates = mvl.reconcile("owner/skia", "owner/v8")
         self.assertEqual(len(updates), 1)
-        gh_json.assert_called_once_with(
-            "api", "--method", "PATCH", "repos/owner/skia/releases/153",
-            "--input", "-", input_data={"body": updates[0]["body"]},
+        self.assertNotIn("New text.", updates[0]["body"])
+        gh_json.assert_any_call(
+            "api", "--method", "PATCH", endpoint, "--input", "-",
+            input_data={"body": reconciled},
         )
+        self.assertEqual(gh_json.call_count, 2)
+
+    def test_new_milestone_and_justified_m158_successor_use_exact_tags(self):
+        for milestone, suffix in [(158, "-attested.2"), (160, ""), (161, "")]:
+            with self.subTest(milestone=milestone):
+                skia = skia_release(milestone)
+                skia["tag_name"] += suffix
+                lock, = skia["assets"]
+                lock["digest"] = "sha256:" + "e" * 64
+                lock["data"].update(pair_policy="chrome-stable-v1", pair_release_tag=skia["tag_name"])
+                legacy = v8_release(milestone)
+                v8 = v8_release(milestone)
+                v8["tag_name"] = f"v8-m{milestone}" + ("-r2" if suffix else "")
+                metadata = v8["assets"][0]["data"]
+                metadata["pair"].update(
+                    source="chromium-stable-release-deps", skia_lock_digest=lock["digest"],
+                    chrome_version=f"{milestone}.0.8000.1", chromium_revision="1" * 40,
+                    chromium_deps_blob="2" * 40, skia_release_tag=skia["tag_name"],
+                    validated_skia_release=skia["tag_name"],
+                )
+                for manifest in metadata["manifests"]:
+                    manifest["v8_version"] = "15.3.76.5"
+                digest = "d" * 64
+                for asset in v8["assets"]:
+                    asset["digest"] = "sha256:" + digest
+                metadata["archive_digests"] = {name: "sha256:" + digest for name in metadata["assets"]}
+                metadata["provenance"] = {}
+                for name in metadata["assets"]:
+                    base = name.removesuffix(".zip")
+                    records = {key: f"{base}.{key}.sha256-{digest}.json"
+                               for key in ("toolchain_receipt", "legal_manifest")}
+                    metadata["provenance"][name] = records
+                    bundle = f"{base}.provenance-attestation.sha256-{digest}.sigstore.json"
+                    for filename in [*records.values(), bundle]:
+                        v8["assets"].append({"name": filename, "digest": "sha256:" + digest})
+                self.assertEqual(mvl.plan_updates([skia], [legacy, v8])[0]["v8_tag"], v8["tag_name"])
+                v8["assets"][1]["digest"] = "sha256:" + "c" * 64
+                self.assertEqual(mvl.plan_updates([skia], [legacy, v8]), [])
 
 
 if __name__ == "__main__":

@@ -218,17 +218,17 @@ every platform to that immutable Skia SHA. The release includes
 `skia-release-lock.json`, which records the exact Skia and Skia-DEPS Dawn revisions.
 After a full, non-test milestone release publishes, the workflow sends a
 `skia_milestone_published` dispatch to `danielraffel/v8-builder`. That repo resolves the
-matching Chromium milestone-branch V8 revision and publishes it through its sealed
-all-platform lane; its independent weekly LKGR releases continue unchanged. Configure
-the skia-builder Actions secret `V8_BUILDER_DISPATCH_TOKEN` with a fine-grained personal
-access token that can access `danielraffel/v8-builder` and has repository **Contents:
-write** permission. A classic personal access token instead needs the `repo` scope. The
-dispatch is intentionally after release creation and carries the immutable producer lock.
-The receiver is idempotent for complete releases and already-active matching builds.
+V8 revision from the matching desktop Chrome Stable release and freezes it before
+building. Configure the skia-builder Actions secret `V8_BUILDER_DISPATCH_TOKEN`
+with a fine-grained personal access token that has access to
+`danielraffel/v8-builder` and repository **Contents: write**. A classic personal
+access token needs the `repo` scope.
 
-Milestone release notes link to the corresponding [matched V8 releases](https://github.com/danielraffel/v8-builder/releases).
-The two releases form a tested Skia/Dawn/V8 tuple, but consumers can download only
-Skia/Dawn, only V8, or both.
+Skia/Dawn publish first. Once V8 finishes, the Skia watcher verifies the exact pair,
+archive digests, and provenance records and fills in the release-note link. The
+watcher preserves an existing exact link. An explicitly corrected Skia release
+uses a fresh `chrome/mNNN-attested.N` tag and a `release_reason`. Its matching V8
+release uses `v8-mNNN-rN`. The original pair and its assets remain available.
 
 ### Workflow Inputs
 
@@ -280,11 +280,15 @@ Each build job validates its records against its own archive before attestation.
 
 Linux and Android archives are checked with `tools/check_linux_archive.py` before upload: no static library may reference PartitionAlloc's `RawPtrBackupRefImpl` without a definition, which is why the Linux and Android GN args set `skia_use_partition_alloc = false`. That line is the one difference between the Android GN args and Pulp's `tools/build-skia-android.sh`.
 
-When a matrix job fails, inspect that job first and rerun only its platform with `skip_release=true` (for example, `platforms=visionos`). A targeted run does not publish a partial release. After every required platform has passed, run one `platforms=all` build to assemble the XCFramework and publish the release. This keeps completed platform builds out of routine recovery runs while preserving a single complete release gate.
+When a matrix job or draft upload fails, rerun failed jobs on the original
+workflow run to reuse successful platform artifacts. If fixing a failed build
+requires a new builder commit, dispatch the same milestone from the updated main
+with a `release_reason`. To investigate one platform in isolation, use its
+selector with `skip_release=true`.
 
 ### Automatic Skia Updates
 
-The `Watch Skia` workflow (`.github/workflows/watch-skia.yml`) runs once per day and checks `google/skia` for the latest `chrome/m*` branch. If this repository does not already have a GitHub release tagged with that branch name, it dispatches `build-skia.yml` with `platforms=all` and `skip_release=false`.
+The `Watch Skia` workflow (`.github/workflows/watch-skia.yml`) runs once per day and checks `google/skia` for the latest `chrome/m*` branch. For an unpublished milestone with no existing build attempt, it dispatches `build-skia.yml` with `platforms=all` and `skip_release=false`.
 
 You can also run the watcher manually:
 

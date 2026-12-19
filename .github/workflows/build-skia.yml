@@ -1,5 +1,5 @@
 name: Build Skia
-run-name: Build Skia
+run-name: ${{ format('Build Skia {0} {1}', inputs.release_tag || inputs.skia_branch || 'chrome/m152', (!inputs.skip_release && !inputs.test_mode && inputs.platforms == 'all') && 'release' || 'test') }}
 on:
   # push:
   workflow_dispatch:
@@ -24,6 +24,9 @@ on:
         required: false
         type: boolean
         default: false
+      release_reason:
+        description: Reason for publishing a corrected successor
+        type: string
       release_tag:
         description: 'Existing branch tag for a backfill, or <skia_branch>-attested.<n> for a re-cut from the base release lock'
         required: false
@@ -45,7 +48,7 @@ on:
         default: macos-15
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.skia_branch || 'chrome/m152' }}-${{ inputs.platforms || 'all' }}-${{ inputs.skip_release && 'skip-release' || 'release' }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.release_tag || inputs.skia_branch || 'chrome/m152' }}
   cancel-in-progress: false
 
 env:
@@ -64,9 +67,43 @@ env:
 # (tools/test_publish_ref_gate.py holds every workflow to that).
 permissions:
   contents: read
+  actions: read
 
 jobs:
+  release-preflight:
+    if: ${{ github.ref == 'refs/heads/main' && !inputs.skip_release && !inputs.test_mode && inputs.platforms == 'all' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    outputs:
+      proceed: ${{ steps.check.outputs.proceed }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SKIA_BRANCH: ${{ inputs.skia_branch || 'chrome/m152' }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_REASON: ${{ inputs.release_reason }}
+        run: |
+          set -euo pipefail
+          python3 tools/release_tag.py "$SKIA_BRANCH" "$RELEASE_TAG" > release-tag.env
+          base="$(sed -n 's/^base=//p' release-tag.env)"
+          publish="$(sed -n 's/^publish=//p' release-tag.env)"
+          if [ -n "$publish" ] && [ "$publish" != "$base" ] && [[ ! "$RELEASE_REASON" =~ [^[:space:]] ]]; then
+            echo "::error::A revised Skia release requires a release_reason"
+            exit 1
+          fi
+          status="$(python3 tools/milestone_release.py preflight "${RELEASE_TAG:-$SKIA_BRANCH}" "$RELEASE_REASON")"
+          echo "$status"
+          if [ "$status" = build ]; then echo "proceed=true" >> "$GITHUB_OUTPUT"; fi
+
   resolve-skia:
+    needs: release-preflight
+    if: ${{ !cancelled() && (needs.release-preflight.result == 'skipped' || needs.release-preflight.outputs.proceed == 'true') }}
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.lock.outputs.tag }}
@@ -74,6 +111,7 @@ jobs:
       milestone: ${{ steps.lock.outputs.milestone }}
       skia: ${{ steps.lock.outputs.skia }}
       dawn: ${{ steps.lock.outputs.dawn }}
+      proceed: ${{ steps.lock.outputs.proceed }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       # A backfill adds an asset to a release that already exists, so it must
@@ -84,6 +122,8 @@ jobs:
         env:
           SKIA_BRANCH: ${{ inputs.skia_branch || 'chrome/m152' }}
           RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_REASON: ${{ inputs.release_reason }}
+          TEST_MODE: ${{ inputs.test_mode }}
           GH_TOKEN: ${{ github.token }}
           SKIP_RELEASE: ${{ inputs.skip_release }}
           PLATFORMS: ${{ inputs.platforms || 'all' }}
@@ -102,6 +142,7 @@ jobs:
           base="$(sed -n 's/^base=//p' release-tag.env)"
           publish="$(sed -n 's/^publish=//p' release-tag.env)"
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "proceed=true" >> "$GITHUB_OUTPUT"
           if [ -n "$RELEASE_TAG" ]; then
             # The lock comes from the base milestone release even when the run
             # publishes an -attested.<n> re-cut, so the revisions are unchanged.
@@ -113,7 +154,15 @@ jobs:
           python3 tools/skia_release_lock.py "$SKIA_BRANCH" ${lock_args[@]+"${lock_args[@]}"} \
             --output skia-release-lock.json \
             --github-output "$GITHUB_OUTPUT"
+          if [ "$SKIP_RELEASE" != true ] && [ "$TEST_MODE" != true ] && [ "$PLATFORMS" = all ]; then
+            jq --arg tag "${publish:-$base}" --arg reason "$RELEASE_REASON" \
+              '. + {pair_policy: "chrome-stable-v1", pair_release_tag: $tag} +
+              (if $reason == "" then {} else {release_reason: $reason} end)' \
+              skia-release-lock.json > enrolled-lock.json
+            mv enrolled-lock.json skia-release-lock.json
+          fi
       - name: Upload immutable release lock
+        if: steps.lock.outputs.proceed == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: skia-release-lock
@@ -121,6 +170,7 @@ jobs:
 
   select-matrix:
     needs: resolve-skia
+    if: needs.resolve-skia.outputs.proceed == 'true'
     runs-on: ubuntu-24.04
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
@@ -1076,7 +1126,7 @@ jobs:
   # portable-linux-arm64 job is the tracked follow-up.)
   portable-linux-x64:
     needs: resolve-skia
-    if: ${{ inputs.platforms == 'all' || contains(inputs.platforms, 'linux') }}
+    if: ${{ needs.resolve-skia.outputs.proceed == 'true' && (inputs.platforms == 'all' || contains(inputs.platforms, 'linux')) }}
     runs-on: ubuntu-24.04
     container:
       image: ubuntu@sha256:74b12b11ffa550fba1929ad4d8d16533c34f6612728469671afba1b03b66881c # ubuntu:22.04
@@ -1430,6 +1480,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SKIA_RELEASE: ${{ needs.resolve-skia.outputs.tag }}
+          RELEASE_REASON: ${{ inputs.release_reason }}
         run: |
           set -euo pipefail
           [[ "$SKIA_RELEASE" =~ ^chrome/m([0-9]+)$ ]]
@@ -1440,22 +1491,17 @@ jobs:
 
           https://raw.githubusercontent.com/google/skia/${SKIA_RELEASE}/RELEASE_NOTES.md
           EOF
+          if [ -n "$RELEASE_REASON" ]; then
+            printf '\n**Reason for this release:** %s\n' "$RELEASE_REASON" >> release-notes.md
+          fi
           # Preserve historical replacement records in regenerated notes.
           python3 src/tools/release_asset_guard.py --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" \
             carry-ledger release-notes.md
 
-      - name: Create Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
-        with:
-          body_path: release-notes.md
-          tag_name: ${{ needs.resolve-skia.outputs.publish || needs.resolve-skia.outputs.tag }}${{ inputs.test_mode && '-test' || '' }}
-          name: ${{ needs.resolve-skia.outputs.publish || needs.resolve-skia.outputs.tag }}${{ inputs.test_mode && ' (Test)' || '' }}
-          draft: false
-          prerelease: ${{ inputs.test_mode }}
-          # Never delete-and-reupload a published asset; the guard step above
-          # has already handled every asset that exists on the release.
-          overwrite_files: false
-          files: |
+      - name: Create release from verified artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_FILES: |
             ./skia-build-mac-universal-gpu-release/skia-build-mac-universal-gpu-release.zip
             ./skia-build-mac-arm64-gpu-release/skia-build-mac-arm64-gpu-release.zip
             ./skia-build-mac-x86_64-gpu-release/skia-build-mac-x86_64-gpu-release.zip
@@ -1477,8 +1523,20 @@ jobs:
             ./skia-release-lock/skia-release-lock.json
             ./skia-build-*/provenance-assets/*.json
             ./skia-build-*-attestation/*.sigstore.json
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TEST_MODE: ${{ inputs.test_mode }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=()
+          while IFS= read -r pattern; do
+            if [ -n "$pattern" ]; then
+              while IFS= read -r file; do files+=("$file"); done < <(compgen -G "$pattern" || true)
+            fi
+          done <<< "$RELEASE_FILES"
+          args=()
+          if [ "$TEST_MODE" = true ]; then args+=(--prerelease); fi
+          python3 src/tools/milestone_release.py publish "${args[@]}" \
+            "$RELEASE_TAG" release-notes.md "${files[@]}"
 
   # Backfill a single ARM64 Windows asset into an existing milestone release
   # without rebuilding the other platform archives. This keeps the normal
@@ -1672,20 +1730,19 @@ jobs:
             --repin-hint "$REPIN_HINT"
 
   trigger-matched-v8:
-    # An -attested.<n> re-cut is not a new Skia milestone, so V8 is not re-triggered.
-    if: ${{ !inputs.skip_release && inputs.platforms == 'all' && !inputs.test_mode && needs.resolve-skia.outputs.publish == '' }}
+    if: ${{ !inputs.skip_release && inputs.platforms == 'all' && !inputs.test_mode && github.ref == 'refs/heads/main' }}
     needs: [resolve-skia, create-release]
     runs-on: ubuntu-24.04
     steps:
       - name: Trigger the matching milestone V8 release
         env:
           GH_TOKEN: ${{ secrets.V8_BUILDER_DISPATCH_TOKEN }}
-          SKIA_RELEASE: ${{ needs.resolve-skia.outputs.tag }}
+          SKIA_RELEASE: ${{ needs.resolve-skia.outputs.publish || needs.resolve-skia.outputs.tag }}
           BUILT_SKIA: ${{ needs.resolve-skia.outputs.skia }}
           BUILT_DAWN: ${{ needs.resolve-skia.outputs.dawn }}
         run: |
           set -euo pipefail
-          [[ "$SKIA_RELEASE" =~ ^chrome/m([0-9]+)$ ]]
+          [[ "$SKIA_RELEASE" =~ ^chrome/m([0-9]+)(-attested\.[1-9][0-9]*)?$ ]]
           milestone="${BASH_REMATCH[1]}"
           jq -n \
             --arg event_type skia_milestone_published \

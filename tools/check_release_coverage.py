@@ -43,19 +43,15 @@ def archive_name(entry: dict) -> str:
 
 
 def find_release_files_block(wf: dict) -> str:
-    """Return the raw `files:` string from the action-gh-release step."""
-    jobs = wf.get("jobs", {})
-    release = jobs.get("create-release")
+    """Return the explicit file patterns passed to the release publisher."""
+    release = wf.get("jobs", {}).get("create-release")
     if not release:
         sys.exit("FAIL: no create-release job found in build-skia.yml")
     for step in release.get("steps", []):
-        uses = step.get("uses", "")
-        if uses.startswith("softprops/action-gh-release"):
-            files = step.get("with", {}).get("files", "")
-            if not files:
-                sys.exit("FAIL: create-release action has no `files:` list")
+        files = step.get("env", {}).get("RELEASE_FILES")
+        if files and "milestone_release.py publish" in step.get("run", ""):
             return files
-    sys.exit("FAIL: no softprops/action-gh-release step in create-release job")
+    sys.exit("FAIL: create-release has no RELEASE_FILES list for the staged publisher")
 
 
 def main() -> int:
@@ -79,8 +75,8 @@ def main() -> int:
         for z in missing:
             print(f"  - {z}")
         print(
-            "\nAdd each to the `files:` list of the create-release "
-            "softprops/action-gh-release step in build-skia.yml."
+            "\nAdd each to the RELEASE_FILES list of the create-release "
+            "staged publish step in build-skia.yml."
         )
         return 1
 

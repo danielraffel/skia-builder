@@ -28,6 +28,8 @@ on:
       - 'tools/skia_release_lock.py'
       - 'tools/test_skia_release_lock.py'
       - 'tools/matched_v8_link.py'
+      - 'tools/milestone_release.py'
+      - 'tools/test_milestone_release.py'
       - 'tools/test_matched_v8_link.py'
       - '.github/workflows/create-xcframework.yml'
       - 'tools/release_asset_guard.py'
@@ -131,6 +133,7 @@ jobs:
       - run: python3 patches/test_apply_dawn_windows_arm64_vector_stl.py
       - run: python3 tools/test_skia_release_lock.py
       - run: python3 tools/test_matched_v8_link.py
+      - run: python3 tools/test_milestone_release.py
       - run: python3 tools/test_windows_arch_flags.py
       # Windows-only patch scripts must not change other platforms' archives.
       - run: python3 tools/test_patch_script_platforms.py

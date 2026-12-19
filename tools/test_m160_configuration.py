@@ -376,7 +376,7 @@ class WasmPublicationGateTests(unittest.TestCase):
         self.assertIn("skia-build-wasm-wasm32-graphite-webgpu-release", listing_script("attest-native"))
         steps = workflow["jobs"]["create-release"]["steps"]
         gate = next(i for i, s in enumerate(steps) if "require_wasm_archives.py" in s.get("run", ""))
-        publish = next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("softprops/"))
+        publish = next(i for i, s in enumerate(steps) if "milestone_release.py publish" in s.get("run", ""))
         guard = next(i for i, s in enumerate(steps) if s.get("name") == "Guard published assets")
         self.assertLess(gate, guard)
         self.assertLess(gate, publish)

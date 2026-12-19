@@ -2,6 +2,7 @@
 """Reconcile Skia milestone release notes to an exact matched V8 release."""
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -9,7 +10,8 @@ import subprocess
 
 
 V8_REPO = "danielraffel/v8-builder"
-SKIA_TAG = re.compile(r"^chrome/m(?P<milestone>[0-9]+)$")
+SKIA_TAG = re.compile(r"^chrome/m(?P<milestone>[0-9]+)(?:-attested\.(?P<successor>[1-9][0-9]*))?$")
+DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 V8_TAG = re.compile(
     r"^v8-m(?P<milestone>[0-9]+)-"
     r"(?P<version>[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?)-"
@@ -92,11 +94,23 @@ def _valid_skia_lock(lock, milestone):
     )
 
 
-def _valid_v8_metadata(metadata, milestone, tag, skia_lock):
+def _valid_v8_metadata(metadata, milestone, tag, skia_lock, canonical=False):
     match = V8_TAG.fullmatch(tag)
-    if not isinstance(metadata, dict) or not match or metadata.get("schema") != 1:
+    if not isinstance(metadata, dict) or metadata.get("schema") != 1:
         return False
-    suffix = tag.removeprefix("v8-")
+    if not canonical and not match:
+        return False
+    if canonical:
+        manifests = metadata.get("manifests") or []
+        versions = {row.get("v8_version") for row in manifests}
+        revision = (metadata.get("pair") or {}).get("v8", "")
+        if (len(versions) != 1 or not SHA40.fullmatch(revision)
+                or not all(isinstance(v, str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+){2,3}", v)
+                           for v in versions)):
+            return False
+        suffix = f"m{milestone}-{versions.pop()}-{revision[:12]}"
+    else:
+        suffix = tag.removeprefix("v8-")
     expected_assets = {f"v8-{platform}-{suffix}.zip" for platform in PLATFORMS}
     if set(metadata.get("assets", [])) != expected_assets:
         return False
@@ -104,17 +118,18 @@ def _valid_v8_metadata(metadata, milestone, tag, skia_lock):
     if not isinstance(pair, dict):
         return False
     if not (
-        pair.get("source") == "chromium-milestone-branch-deps"
+        pair.get("source") == ("chromium-stable-release-deps" if canonical
+                               else "chromium-milestone-branch-deps")
         and pair.get("pair_kind") == "chromium-milestone"
         and pair.get("this_artifact") == "v8"
         and pair.get("milestone") == milestone
-        and pair.get("skia_release_tag") == f"chrome/m{milestone}"
-        and pair.get("validated_skia_release") == f"chrome/m{milestone}"
+        and pair.get("skia_release_tag") == skia_lock.get("pair_release_tag", f"chrome/m{milestone}")
+        and pair.get("validated_skia_release") == pair["skia_release_tag"]
         and pair.get("built_skia") == skia_lock["built_skia"]
         and pair.get("built_dawn") == skia_lock["built_dawn"]
         and pair.get("built_revision") == pair.get("v8")
         and bool(SHA40.fullmatch(pair.get("v8", "")))
-        and pair["v8"].startswith(match.group("revision"))
+        and (canonical or pair["v8"].startswith(match.group("revision")))
     ):
         return False
     manifests = metadata.get("manifests")
@@ -136,6 +151,36 @@ def _valid_v8_metadata(metadata, milestone, tag, skia_lock):
     )
 
 
+def _canonical_assets_match(release, metadata, lock_asset):
+    pair = metadata["pair"]
+    if (pair.get("skia_lock_digest") != lock_asset["digest"]
+            or not all(SHA40.fullmatch(pair.get(key, "")) for key in (
+                "chromium_revision", "chromium_deps_blob"))
+            or not re.fullmatch(rf"{pair['milestone']}(?:\.[0-9]+){{3}}", pair.get("chrome_version", ""))):
+        return False
+    assets = {a["name"]: a.get("digest") for a in release["assets"]}
+    required = {"release-metadata.json"}
+    archive_digests = metadata.get("archive_digests", {})
+    if set(archive_digests) != set(metadata["assets"]):
+        return False
+    for archive in metadata["assets"]:
+        if assets.get(archive) != archive_digests[archive]:
+            return False
+        provenance = metadata.get("provenance", {}).get(archive, {})
+        required.add(archive)
+        for key in ("toolchain_receipt", "legal_manifest"):
+            filename = provenance.get(key, "")
+            digest = re.search(r"\.sha256-([0-9a-f]{64})\.json$", filename)
+            if (not filename.startswith(archive.removesuffix(".zip") + ".")
+                    or not digest or assets.get(filename) != "sha256:" + digest[1]):
+                return False
+        prefix = archive.removesuffix(".zip") + ".provenance-attestation.sha256-"
+        bundles = [name for name in assets if name.startswith(prefix)]
+        if len(bundles) != 1 or assets[bundles[0]] != "sha256:" + bundles[0].removeprefix(prefix).removesuffix(".sigstore.json"):
+            return False
+    return all(DIGEST.fullmatch(assets.get(name) or "") for name in required)
+
+
 def _provisional_line(milestone):
     return (
         f"**Matched V8 release:** [V8 builds for M{milestone}]"
@@ -152,8 +197,8 @@ def _exact_line(milestone, tag):
 
 def _reconciled_line_pattern(milestone):
     tag = (
-        rf"v8-m{milestone}-[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?-"
-        rf"[0-9a-f]{{12}}"
+        rf"v8-m{milestone}(?:-r[1-9][0-9]*|-[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?-"
+        rf"[0-9a-f]{{12}})?"
     )
     return re.compile(
         rf"^\*\*Matched V8 release:\*\* \[M{milestone} matched V8: "
@@ -166,18 +211,17 @@ def _reconciled_line_pattern(milestone):
 
 def updated_body(body, milestone, v8_tag):
     """Replace only a link owned by this producer; preserve all other notes."""
-    replacement = _exact_line(milestone, v8_tag)
-    provisional = re.compile(
-        rf"^{re.escape(_provisional_line(milestone))}$", re.MULTILINE
-    )
-    result, count = provisional.subn(replacement, body, count=1)
-    if count == 0:
-        result, count = _reconciled_line_pattern(milestone).subn(
-            replacement, body, count=1
-        )
-    if count == 0:
+    if _reconciled_line_pattern(milestone).search(body):
         return None
-    return None if result == body else result
+    provisional = _provisional_line(milestone)
+    lines = body.splitlines(keepends=True)
+    if sum(line.startswith("**Matched V8 release:**") for line in lines) != 1:
+        return None
+    for index, line in enumerate(lines):
+        if line.rstrip("\r\n") == provisional:
+            lines[index] = _exact_line(milestone, v8_tag) + line[len(provisional):]
+            return "".join(lines)
+    return None
 
 
 def _embedded_json(asset):
@@ -197,17 +241,40 @@ def plan_updates(skia_releases, v8_releases, load_skia_json=_embedded_json,
         lock = load_skia_json(lock_asset) if lock_asset else None
         if not _valid_skia_lock(lock, milestone):
             continue
-        v8_release = None
-        for candidate in _canonical_v8_candidates(v8_releases, milestone):
-            metadata_asset = _asset(candidate, "release-metadata.json")
-            metadata = load_v8_json(metadata_asset)
-            if _valid_v8_metadata(
-                metadata, milestone, candidate["tag_name"], lock
-            ):
-                v8_release = candidate
-                break
-        if not v8_release:
+        exact = _reconciled_line_pattern(milestone).search(release.get("body") or "")
+        canonical = lock.get("pair_policy") == "chrome-stable-v1"
+        if canonical:
+            if lock.get("pair_release_tag") != tag or not DIGEST.fullmatch(lock_asset.get("digest") or ""):
+                continue
+            successor = match["successor"]
+            target = f"v8-m{milestone}" + (f"-r{successor}" if successor else "")
+            candidates = [r for r in v8_releases if r["tag_name"] == target and _published(r)]
+        elif not match["successor"]:
+            candidates = _canonical_v8_candidates(v8_releases, milestone)
+        else:
             continue
+        if exact:
+            candidates = [r for r in candidates if r["tag_name"] == exact["tag"]]
+        verified = []
+        for candidate in candidates:
+            metadata_asset = _asset(candidate, "release-metadata.json")
+            if not metadata_asset:
+                continue
+            metadata = load_v8_json(metadata_asset)
+            if not _valid_v8_metadata(metadata, milestone, candidate["tag_name"], lock, canonical):
+                continue
+            if canonical and not _canonical_assets_match(candidate, metadata, lock_asset):
+                continue
+            verified.append(candidate)
+        if exact:
+            if len(verified) != 1:
+                print(f"{tag}: existing link requires verification ({exact['tag']}); preserving it.")
+            continue
+        if len(verified) != 1:
+            if verified:
+                print(f"{tag}: ambiguous verified V8 releases; leaving the current notes intact.")
+            continue
+        v8_release, = verified
         body = updated_body(release.get("body") or "", milestone, v8_release["tag_name"])
         if body is not None:
             updates.append({
@@ -238,10 +305,13 @@ def _list_releases(repo):
 
 
 def _load_asset_json(repo, asset):
-    return _gh_json(
-        "api", "-H", "Accept: application/octet-stream",
+    raw = subprocess.check_output([
+        "gh", "api", "-H", "Accept: application/octet-stream",
         f"repos/{repo}/releases/assets/{asset['id']}",
-    )
+    ])
+    if asset.get("digest") and asset["digest"] != "sha256:" + hashlib.sha256(raw).hexdigest():
+        raise ValueError(f"Release asset {asset['id']} failed digest verification")
+    return json.loads(raw)
 
 
 def reconcile(skia_repo, v8_repo, dry_run=False):
@@ -255,14 +325,23 @@ def reconcile(skia_repo, v8_repo, dry_run=False):
         action = "Would update" if dry_run else "Updating"
         print(f"{action} {update['tag_name']} -> {update['v8_tag']}")
         if not dry_run:
-            _gh_json(
-                "api", "--method", "PATCH",
-                f"repos/{skia_repo}/releases/{update['id']}",
-                "--input", "-",
-                input_data={"body": update["body"]},
+            endpoint = f"repos/{skia_repo}/releases/{update['id']}"
+            current = _gh_json("api", endpoint)
+            fresh = plan_updates(
+                [current], _list_releases(v8_repo),
+                load_skia_json=lambda asset: _load_asset_json(skia_repo, asset),
+                load_v8_json=lambda asset: _load_asset_json(v8_repo, asset),
             )
+            if not fresh or fresh[0]["tag_name"] != update["tag_name"] or fresh[0]["v8_tag"] != update["v8_tag"]:
+                continue
+            result = _gh_json(
+                "api", "--method", "PATCH", endpoint, "--input", "-",
+                input_data={"body": fresh[0]["body"]},
+            )
+            if result.get("body") != fresh[0]["body"]:
+                raise ValueError(f"Could not verify notes update for {update['tag_name']}")
     if not updates:
-        print("All eligible Skia releases already have exact matched V8 links.")
+        print("No Skia release-note changes planned.")
     return updates
 
 

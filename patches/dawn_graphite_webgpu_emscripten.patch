@@ -1,3 +1,90 @@
+--- a/src/gpu/graphite/dawn/DawnBuffer.cpp
++++ b/src/gpu/graphite/dawn/DawnBuffer.cpp
+@@ -15,50 +15,6 @@
+
+ namespace skgpu::graphite {
+ namespace {
+-#if defined(__EMSCRIPTEN__)
+-bool is_map_succeeded(WGPUBufferMapAsyncStatus status) {
+-    return status == WGPUBufferMapAsyncStatus_Success;
+-}
+-
+-[[maybe_unused]]
+-void log_map_error(WGPUBufferMapAsyncStatus status, const char*) {
+-    const char* statusStr;
+-    SkLogPriority priority = SkLogPriority::kError;
+-    switch (status) {
+-        case WGPUBufferMapAsyncStatus_ValidationError:
+-            statusStr = "ValidationError";
+-            break;
+-        case WGPUBufferMapAsyncStatus_Unknown:
+-            statusStr = "Unknown";
+-            break;
+-        case WGPUBufferMapAsyncStatus_DeviceLost:
+-            statusStr = "DeviceLost";
+-            break;
+-        case WGPUBufferMapAsyncStatus_DestroyedBeforeCallback:
+-            statusStr = "DestroyedBeforeCallback";
+-            priority = SkLogPriority::kDebug;
+-            break;
+-        case WGPUBufferMapAsyncStatus_UnmappedBeforeCallback:
+-            statusStr = "UnmappedBeforeCallback";
+-            priority = SkLogPriority::kDebug;
+-            break;
+-        case WGPUBufferMapAsyncStatus_MappingAlreadyPending:
+-            statusStr = "MappingAlreadyPending";
+-            break;
+-        case WGPUBufferMapAsyncStatus_OffsetOutOfRange:
+-            statusStr = "OffsetOutOfRange";
+-            break;
+-        case WGPUBufferMapAsyncStatus_SizeOutOfRange:
+-            statusStr = "SizeOutOfRange";
+-            break;
+-        default:
+-            statusStr = "<other>";
+-            break;
+-    }
+-    SKIA_LOG(priority, "Buffer async map failed with status %s.", statusStr);
+-}
+-
+-#else
+
+ bool is_map_succeeded(wgpu::MapAsyncStatus status) {
+     return status == wgpu::MapAsyncStatus::Success;
+@@ -86,7 +42,6 @@
+               static_cast<int>(message.length),
+               message.data);
+ }
+-#endif  // defined(__EMSCRIPTEN__)
+ }  // namespace
+
+ sk_sp<DawnBuffer> DawnBuffer::Make(const DawnSharedContext* sharedContext,
+@@ -241,17 +196,6 @@
+     bool isWrite = fBuffer.GetUsage() & wgpu::BufferUsage::MapWrite;
+     auto buffer = sk_ref_sp(this);
+
+-#if defined(__EMSCRIPTEN__)
+-    fBuffer.MapAsync(
+-            isWrite ? wgpu::MapMode::Write : wgpu::MapMode::Read,
+-            0,
+-            fBuffer.GetSize(),
+-            [](WGPUBufferMapAsyncStatus s, void* userData) {
+-                sk_sp<DawnBuffer> buffer(static_cast<DawnBuffer*>(userData));
+-                buffer->mapCallback(s, /*message=*/nullptr);
+-            },
+-            buffer.release());
+-#else
+     // Map with AllowSpontaneous so that if Dawn can trigger the callback immediately
+     // if possible,
+     fBuffer.MapAsync(
+@@ -262,7 +206,6 @@
+             [buffer](wgpu::MapAsyncStatus s, wgpu::StringView m) {
+                 buffer->mapCallback(s, m);
+             });
+-#endif
+ }
+
+ void DawnBuffer::onMap() {
 --- a/src/gpu/graphite/dawn/DawnCaps.cpp
 +++ b/src/gpu/graphite/dawn/DawnCaps.cpp
 @@ -29,6 +29,7 @@
@@ -8,7 +95,20 @@
  #include <emscripten/version.h>
  #endif
 
-@@ -338,7 +339,18 @@
+@@ -295,10 +296,9 @@
+ #endif // defined(__EMSCRIPTEN__)
+
+ #if defined(__EMSCRIPTEN__)
+-    wgpu::SupportedLimits supportedLimits;
+-    [[maybe_unused]] wgpu::Status status = backendContext.fDevice.GetLimits(&supportedLimits);
++    wgpu::Limits limits;
++    [[maybe_unused]] wgpu::Status status = backendContext.fDevice.GetLimits(&limits);
+     SkASSERT(status == wgpu::Status::Success);
+-    wgpu::Limits& limits = supportedLimits.limits;
+ #else
+     wgpu::CompatibilityModeLimits compatLimits;
+     wgpu::Limits limits{.nextInChain = &compatLimits};
+@@ -339,7 +339,18 @@
                                                                         : Layout::kStd430;
      fResourceBindingReqs.fSeparateTextureAndSamplerBinding = true;
 
@@ -28,7 +128,7 @@
      // We need 32 bytes push constant for 2 vectors worth of intrinsic data.
      fResourceBindingReqs.fUsePushConstantsForIntrinsicConstants =
              limits.maxImmediateSize >= DawnGraphicsPipeline::kIntrinsicUniformSize;
-@@ -368,7 +380,7 @@
+@@ -369,7 +380,7 @@
      // WASM doesn't provide a way to query the backend, so can't tell if we are on a backend that
      // needs to have SSBOs disabled. Pessimistically assume we could be. Once the above conditions
      // go away in Dawn-native, then we can assume SSBOs are always supported in pure WebGPU too.
@@ -39,7 +139,31 @@
      fDrawBufferCanBeMapped = false;
 --- a/src/gpu/graphite/dawn/DawnCommandBuffer.cpp
 +++ b/src/gpu/graphite/dawn/DawnCommandBuffer.cpp
-@@ -1054,15 +1054,10 @@
+@@ -27,11 +27,6 @@
+
+ #if defined(__EMSCRIPTEN__)
+ #include <emscripten/version.h>
+-
+-namespace wgpu {
+-using TexelCopyBufferInfo = ImageCopyBuffer;
+-using TexelCopyTextureInfo = ImageCopyTexture;
+-}  // namespace wgpu
+ #endif
+
+ namespace skgpu::graphite {
+@@ -367,11 +362,7 @@
+ #endif
+
+ #if WGPU_TIMESTAMP_WRITES_DEFINED
+-#if defined(__EMSCRIPTEN__)
+-    wgpu::RenderPassTimestampWrites wgpuTimestampWrites;
+-#else
+     wgpu::PassTimestampWrites wgpuTimestampWrites;
+-#endif
+     if (!fSharedContext->dawnCaps()->supportsCommandBufferTimestamps() && fTimestampQueryBuffer) {
+         SkASSERT(fTimestampQuerySet);
+         wgpuTimestampWrites.querySet = fTimestampQuerySet;
+@@ -1064,15 +1055,10 @@
  }
 
  bool DawnCommandBuffer::updateIntrinsicUniformsAsPushConstant(UniformDataBlock uniformData) {
@@ -55,6 +179,66 @@
  }
 
  void DawnCommandBuffer::setViewport(SkIRect viewport) {
+@@ -1165,11 +1151,7 @@
+     SkASSERT(!fActiveComputePassEncoder);
+     wgpu::ComputePassDescriptor wgpuComputePassDescriptor = {};
+ #if WGPU_TIMESTAMP_WRITES_DEFINED
+-#if defined(__EMSCRIPTEN__)
+-    wgpu::ComputePassTimestampWrites wgpuTimestampWrites;
+-#else
+     wgpu::PassTimestampWrites wgpuTimestampWrites;
+-#endif
+     if (!fSharedContext->dawnCaps()->supportsCommandBufferTimestamps() && fTimestampQueryBuffer) {
+         SkASSERT(fTimestampQuerySet);
+         wgpuTimestampWrites.querySet = fTimestampQuerySet;
+--- a/src/gpu/graphite/dawn/DawnErrorChecker.cpp
++++ b/src/gpu/graphite/dawn/DawnErrorChecker.cpp
+@@ -54,12 +54,17 @@
+                 , fWait(sharedContext) {}
+     } errorState(fSharedContext);
+
+-    wgpu::ErrorCallback errorCallback = [](WGPUErrorType status, const char* msg, void* userData) {
+-        ErrorState* errorState = static_cast<ErrorState*>(userData);
+-        if (status != WGPUErrorType_NoError) {
++    auto errorCallback = [](wgpu::PopErrorScopeStatus status,
++                            wgpu::ErrorType type,
++                            wgpu::StringView msg,
++                            ErrorState* errorState) {
++        if (status != wgpu::PopErrorScopeStatus::Success || type != wgpu::ErrorType::NoError) {
+             SkASSERT(errorState->fScopeIdx >= 0);
+             const char* errorScopeName = kErrorScopeNames[errorState->fScopeIdx];
+-            SKIA_LOG_E("Failed in error scope (%s): %s", errorScopeName, msg);
++            SKIA_LOG_E("Failed in error scope (%s): %.*s",
++                       errorScopeName,
++                       static_cast<int>(msg.length),
++                       msg.data);
+             errorState->fError |= kErrorScopeTypes[errorState->fScopeIdx];
+         }
+         errorState->fScopeIdx--;
+@@ -68,17 +73,20 @@
+
+     // Pop all three error scopes:
+     // Internal
+-    fSharedContext->device().PopErrorScope(errorCallback, &errorState);
++    fSharedContext->device().PopErrorScope(
++            wgpu::CallbackMode::AllowSpontaneous, errorCallback, &errorState);
+     errorState.fWait.busyWait();
+     errorState.fWait.reset();
+
+     // OutOfMemory
+-    fSharedContext->device().PopErrorScope(errorCallback, &errorState);
++    fSharedContext->device().PopErrorScope(
++            wgpu::CallbackMode::AllowSpontaneous, errorCallback, &errorState);
+     errorState.fWait.busyWait();
+     errorState.fWait.reset();
+
+     // Validation
+-    fSharedContext->device().PopErrorScope(errorCallback, &errorState);
++    fSharedContext->device().PopErrorScope(
++            wgpu::CallbackMode::AllowSpontaneous, errorCallback, &errorState);
+     errorState.fWait.busyWait();
+ #else
+     struct ErrorState {
 --- a/src/gpu/graphite/dawn/DawnGraphicsPipeline.cpp
 +++ b/src/gpu/graphite/dawn/DawnGraphicsPipeline.cpp
 @@ -598,13 +598,11 @@
@@ -71,3 +255,160 @@
          auto layout = device.CreatePipelineLayout(&layoutDesc);
          if (!layout) {
              return {};
+@@ -628,11 +626,7 @@
+             layout.attributes = staticDataAttributes.data();
+         } else {
+             layout.arrayStride = 0;
+-#if defined(__EMSCRIPTEN__)
+-            layout.stepMode = wgpu::VertexStepMode::VertexBufferNotUsed;
+-#else
+             layout.stepMode = wgpu::VertexStepMode::Undefined;
+-#endif
+             layout.attributeCount = 0;
+             layout.attributes = nullptr;
+         }
+@@ -654,11 +648,7 @@
+             layout.attributes = appendDataAttributes.data();
+         } else {
+             layout.arrayStride = 0;
+-#if defined(__EMSCRIPTEN__)
+-            layout.stepMode = wgpu::VertexStepMode::VertexBufferNotUsed;
+-#else
+             layout.stepMode = wgpu::VertexStepMode::Undefined;
+-#endif
+             layout.attributeCount = 0;
+             layout.attributes = nullptr;
+         }
+--- a/src/gpu/graphite/dawn/DawnGraphiteUtils.cpp
++++ b/src/gpu/graphite/dawn/DawnGraphiteUtils.cpp
+@@ -510,11 +510,7 @@
+                                  const SkSL::NativeShader& wgsl,
+                                  wgpu::ShaderModule* module,
+                                  ShaderErrorHandler* errorHandler) {
+-#if defined(__EMSCRIPTEN__)
+-    wgpu::ShaderModuleWGSLDescriptor wgslDesc;
+-#else
+     wgpu::ShaderSourceWGSL wgslDesc;
+-#endif
+     wgslDesc.code = wgsl.fText.c_str();
+
+     wgpu::ShaderModuleDescriptor desc;
+--- a/src/gpu/graphite/dawn/DawnQueueManager.cpp
++++ b/src/gpu/graphite/dawn/DawnQueueManager.cpp
+@@ -16,8 +16,7 @@
+ namespace skgpu::graphite {
+ namespace {
+ #if defined(__EMSCRIPTEN__)
+-// GpuWorkSubmission with AsyncWait. This is useful for wasm where wgpu::Future
+-// is not available yet.
++// Let the browser event loop complete queued work.
+ class DawnWorkSubmissionWithAsyncWait final : public GpuWorkSubmission {
+ public:
+     DawnWorkSubmissionWithAsyncWait(std::unique_ptr<CommandBuffer> cmdBuffer,
+@@ -37,9 +36,9 @@
+         const DawnSharedContext* sharedContext)
+         : GpuWorkSubmission(std::move(cmdBuffer), queueManager), fAsyncWait(sharedContext) {
+     queueManager->dawnQueue().OnSubmittedWorkDone(
+-            [](WGPUQueueWorkDoneStatus, void* userData) {
+-                auto asyncWaitPtr = static_cast<DawnAsyncWait*>(userData);
+-                asyncWaitPtr->signal();
++            wgpu::CallbackMode::AllowSpontaneous,
++            [](wgpu::QueueWorkDoneStatus, wgpu::StringView, DawnAsyncWait* wait) {
++                wait->signal();
+             },
+             &fAsyncWait);
+ }
+--- a/src/gpu/graphite/dawn/DawnResourceProvider.cpp
++++ b/src/gpu/graphite/dawn/DawnResourceProvider.cpp
+@@ -35,11 +35,7 @@
+ constexpr uint32_t kBufferBindingSizeAlignment = 16;
+
+ wgpu::ShaderModule create_shader_module(const wgpu::Device& device, const char* source) {
+-#if defined(__EMSCRIPTEN__)
+-    wgpu::ShaderModuleWGSLDescriptor wgslDesc;
+-#else
+     wgpu::ShaderSourceWGSL wgslDesc;
+-#endif
+     wgslDesc.code = source;
+     wgpu::ShaderModuleDescriptor descriptor;
+     descriptor.nextInChain = &wgslDesc;
+--- a/src/gpu/graphite/dawn/DawnSharedContext.cpp
++++ b/src/gpu/graphite/dawn/DawnSharedContext.cpp
+@@ -21,11 +21,7 @@
+ namespace {
+
+ wgpu::ShaderModule CreateNoopFragment(const wgpu::Device& device) {
+-#if defined(__EMSCRIPTEN__)
+-    wgpu::ShaderModuleWGSLDescriptor wgslDesc;
+-#else
+     wgpu::ShaderSourceWGSL wgslDesc;
+-#endif
+     wgslDesc.code =
+             "@fragment\n"
+             "fn main() {}\n";
+--- a/third_party/dawn/BUILD.gn
++++ b/third_party/dawn/BUILD.gn
+@@ -9,6 +9,11 @@
+
+ import("//gn/skia.gni")
+ import("//third_party/dawn/args.gni")
++
++declare_args() {
++  skia_use_emdawnwebgpu = false
++}
++_use_emdawnwebgpu = is_wasm && skia_use_emdawnwebgpu
+
+ if (is_win) {
+   # On Windows, the normal cc/cxx variables are just "clang" and "clang++"
+@@ -132,7 +137,12 @@
+ }
+
+ config("dawn_api_config") {
+-  if (!is_canvaskit) {
++  if (_use_emdawnwebgpu) {
++    # Match CanvasKit's header selection while keeping the standalone archive.
++    cflags_cc = [
++      "--use-port=" + rebase_path("skia_emdawnwebgpu.py", root_build_dir),
++    ]
++  } else if (!is_canvaskit) {
+     include_dirs = [
+       "../externals/dawn",
+       "../externals/dawn/include",
+@@ -154,7 +164,9 @@
+   } else {
+     libs = []
+   }
+-  libs += [ "$root_out_dir/$_dawn_lib_name" ]
++  if (!_use_emdawnwebgpu) {
++    libs += [ "$root_out_dir/$_dawn_lib_name" ]
++  }
+
+   # https://dawn.googlesource.com/dawn/+/647c352f57aa8a4c2666258455158a36c0c385af/src/dawn/native/BUILD.gn#645
+   if (is_mac || is_ios) {
+@@ -318,7 +330,9 @@
+ }
+
+ group("dawn") {
+-  public_deps = [ ":dawn_cmake" ]
++  if (!_use_emdawnwebgpu) {
++    public_deps = [ ":dawn_cmake" ]
++  }
+
+   public_configs = [ ":dawn_api_config" ]
+
+--- /dev/null
++++ b/third_party/dawn/skia_emdawnwebgpu.py
+@@ -0,0 +1,13 @@
++# Use the Dawn release that exposes RenderPassEncoder.SetImmediates.
++_VERSION = "v20261105.214757"
++EXTERNAL_PORT = (
++    f"https://github.com/google/dawn/releases/download/{_VERSION}/emdawnwebgpu_pkg-{_VERSION}.zip"
++)
++SHA512 = (
++    "ad5cfd55ee87d4b878360a180295e368eca53677c97029e7ab40f6a1b655b41d4057"
++    "9f3290edc9d4ba4d48246367860c893dd475bb0a71dd78c491a0e69a364c"
++)
++PORT_FILE = "emdawnwebgpu_pkg/emdawnwebgpu.port.py"
++LICENSE = "BSD-3-Clause and Emscripten (MIT OR NCSA)"
++DESCRIPTION = "Dawn's WebGPU bindings for Emscripten"
++URL = "https://dawn.googlesource.com/dawn/+/refs/heads/main/src/emdawnwebgpu/pkg/README.md"

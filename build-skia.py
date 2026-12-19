@@ -397,6 +397,7 @@ PLATFORM_GN_ARGS = {
     skia_enable_ganesh = false
     skia_enable_graphite = true
     skia_use_dawn = true
+    skia_use_emdawnwebgpu = true
     skia_use_webgpu = true
     skia_use_webgl = false
     skia_use_gl = false
@@ -1225,6 +1226,8 @@ skia_enable_svg = false
         dest_dir.mkdir(parents=True, exist_ok=True)
 
         for dir_path in PACKAGE_DIRS:
+            if self.variant == "graphite-webgpu" and dir_path == "third_party/externals/dawn/include":
+                continue
             src_path = SKIA_SRC_DIR / dir_path
             if src_path.exists() and src_path.is_dir():
                 for root, dirs, files in os.walk(src_path):
@@ -1728,7 +1731,7 @@ skia_enable_svg = false
             self.package_icu_data(BASE_DIR / "share")
 
         # Copy generated Dawn headers (for Graphite WebGPU backend)
-        if self.variant != "cpu":
+        if self.variant not in ("cpu", "graphite-webgpu"):
             # Use the first arch's build dir for generated headers (they're the same across archs)
             first_arch = self.archs[0]
             build_dir = TMP_DIR / f"{self.platform}_{self.config}_{first_arch}_{self.variant}"

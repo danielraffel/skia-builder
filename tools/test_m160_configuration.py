@@ -194,6 +194,20 @@ class BuildConfigurationTests(unittest.TestCase):
         }.items():
             self.assertEqual(values[key], value)
 
+    def test_emdawn_port_is_enabled_only_for_wasm_graphite(self):
+        for platform, variant in (("wasm", "graphite-webgpu"), ("wasm", "gpu"),
+                                  ("wasm", "gpu-simd"), ("linux", "gpu")):
+            with self.subTest(platform=platform, variant=variant):
+                script = build_skia.SkiaBuildScript()
+                script.platform, script.variant = platform, variant
+                arch = "wasm32" if platform == "wasm" else "x64"
+                with patch.object(build_skia.subprocess, "run") as run:
+                    script.generate_gn_args(arch)
+                for args in (run.call_args.args[0][-1], script.generate_gn_args_summary(arch)):
+                    self.assertEqual(
+                        "skia_use_emdawnwebgpu = true" in args, variant == "graphite-webgpu")
+                    self.assertNotIn("is_canvaskit = true", args)
+
     def test_graphite_ninja_targets_skip_disabled_modules(self):
         script = build_skia.SkiaBuildScript()
         script.platform, script.variant = "wasm", "graphite-webgpu"
@@ -393,13 +407,11 @@ class WasmPublicationGateTests(unittest.TestCase):
         self.assertLess(steps.index(check), names.index("Upload artifact"))
 
         smoke = steps[names.index("Build Graphite WebGPU C++ smoke consumer")]
-        self.assertIn("$RUNNER_TEMP/emsdk/upstream/emscripten/em++", smoke["run"])
+        self.assertIn("$source_root/third_party/externals/emsdk/upstream/emscripten/em++", smoke["run"])
+        self.assertIn('port="$source_root/third_party/dawn/skia_emdawnwebgpu.py"', smoke["run"])
+        self.assertIn('--use-port="$port"', smoke["run"])
         self.assertIn("ERROR_ON_UNDEFINED_SYMBOLS=1", smoke["run"])
         self.assertNotIn("ERROR_ON_UNDEFINED_SYMBOLS=0", smoke["run"])
-
-        emsdk = steps[names.index("Select emsdk 6.0.2 for Graphite WebGPU")]
-        self.assertIn("ca38f487f28b7c3c16f8f70cd0e012099ac4b7e2", emsdk["run"])
-        self.assertIn("rev-parse HEAD", emsdk["run"])
 
     def test_attest_listing_refuses_a_missing_simd_archive_at_m160(self):
         for milestone, platforms, ok in (("160", "all", False), ("158", "all", True), ("160", "wasm", True)):

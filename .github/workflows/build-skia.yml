@@ -317,23 +317,6 @@ jobs:
         if: steps.check.outputs.should_build == 'true'
         run: git config --global init.defaultBranch main
 
-      - name: Select emsdk 6.0.2 for Graphite WebGPU
-        if: steps.check.outputs.should_build == 'true' && matrix.variant == 'graphite-webgpu'
-        shell: bash
-        run: |
-          set -euo pipefail
-          emsdk_commit=ca38f487f28b7c3c16f8f70cd0e012099ac4b7e2
-          git init -q "$RUNNER_TEMP/emsdk"
-          git -C "$RUNNER_TEMP/emsdk" fetch -q --depth 1 https://github.com/emscripten-core/emsdk "$emsdk_commit"
-          git -C "$RUNNER_TEMP/emsdk" checkout -q FETCH_HEAD
-          test "$(git -C "$RUNNER_TEMP/emsdk" rev-parse HEAD)" = "$emsdk_commit"
-          "$RUNNER_TEMP/emsdk/emsdk" install 6.0.2
-          "$RUNNER_TEMP/emsdk/emsdk" activate 6.0.2
-          echo "EMSDK=$RUNNER_TEMP/emsdk" >> "$GITHUB_ENV"
-          echo "$RUNNER_TEMP/emsdk" >> "$GITHUB_PATH"
-          echo "$RUNNER_TEMP/emsdk/upstream/emscripten" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/emsdk/upstream/emscripten/emcc" --version
-
       - name: Install LLVM and Clang (Linux)
         if: steps.check.outputs.should_build == 'true' && runner.os == 'Linux' && matrix.platform != 'android'
         shell: bash
@@ -609,12 +592,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          emxx="$RUNNER_TEMP/emsdk/upstream/emscripten/em++"
+          source_root=build/src/skia
+          emxx="$source_root/third_party/externals/emsdk/upstream/emscripten/em++"
+          port="$source_root/third_party/dawn/skia_emdawnwebgpu.py"
           mapfile -t libs < <(find "build/${{ matrix.platform }}-${{ matrix.variant }}" -name '*.a' -print)
-          "$emxx" -std=c++20 -fno-exceptions -fno-rtti -Ibuild/include \
+          "$emxx" -std=c++20 -fno-exceptions -fno-rtti -pthread -Ibuild/include \
+            -DSK_TRIVIAL_ABI='[[clang::trivial_abi]]' \
             example/main-wasm-graphite.cpp "${libs[@]}" \
-            --use-port=emdawnwebgpu -sERROR_ON_UNDEFINED_SYMBOLS=1 \
-            -sSTANDALONE_WASM=1 -o graphite-smoke.wasm
+            --use-port="$port" -sERROR_ON_UNDEFINED_SYMBOLS=1 \
+            --emrun -sEXIT_RUNTIME=1 -o graphite-smoke.html
 
       - name: Verify Graphite WebGPU slice
         if: steps.check.outputs.should_build == 'true' && matrix.variant == 'graphite-webgpu' && !inputs.test_mode

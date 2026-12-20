@@ -28,6 +28,7 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote
 
 LEDGER_START = "<!-- release-asset-replacements:start -->"
 LEDGER_END = "<!-- release-asset-replacements:end -->"
@@ -178,6 +179,12 @@ class Gh:
     def upload(self, tag: str, path: Path) -> None:
         args = ["release", "upload", tag, str(path), "--repo", self.repo]
         self._run(*args)
+
+    def upload_by_id(self, upload_url: str, path: Path) -> None:
+        endpoint = upload_url.split("{", 1)[0] + f"?name={quote(path.name)}"
+        self._run("api", endpoint, "--method", "POST",
+                  "-H", "Content-Type: application/octet-stream",
+                  "--input", str(path))
 
 
 def existing_assets(gh: Gh, tag: str, release: dict | None) -> dict[str, dict]:

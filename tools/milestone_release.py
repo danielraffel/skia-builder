@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -29,13 +30,21 @@ def get_release_by_id(gh, release_id, retries=3, backoff=0.1):
         result = gh._run("api", endpoint, check=False)
         if result.returncode == 0:
             return json.loads(result.stdout)
-        if "404" not in result.stderr and "Not Found" not in result.stderr:
+        if not re.search(r"\bHTTP\s+404\b", result.stderr, re.IGNORECASE):
             raise ValueError(f"Could not read Skia draft {release_id}: "
                              f"{result.stderr.strip() or result.stdout.strip()}")
         if attempt + 1 < retries:
             time.sleep(backoff * (2 ** attempt))
     raise ValueError(f"Could not read Skia draft {release_id} by id after "
                      f"{retries} attempts: GitHub returned 404")
+
+
+def verify_draft_identity(draft, release_id, tag, owner, builder_sha):
+    if (draft.get("id") != release_id or draft.get("tag_name") != tag
+            or not draft.get("draft")
+            or owner not in (draft.get("body") or "").splitlines()
+            or draft.get("target_commitish") != builder_sha):
+        raise ValueError("The Skia draft changed before uploads")
 
 
 def may_build(gh, tag, title, head, run_number=None, reason=""):
@@ -101,18 +110,20 @@ def publish(gh, tag, notes, files, prerelease=False):
         if asset["name"] in local and asset.get("state") == "starter" and asset["size"] == 0:
             gh._run("api", "--method", "DELETE", f"repos/{gh.repo}/releases/assets/{asset['id']}")
     draft = get_release_by_id(gh, release_id)
-    if not draft["draft"] or draft["id"] != release_id:
-        raise ValueError("The Skia draft changed before uploads")
+    verify_draft_identity(draft, release_id, tag, owner, builder_sha)
+    upload_url = draft.get("upload_url")
+    if not upload_url:
+        raise ValueError("The Skia draft has no asset upload URL")
     existing = existing_assets(gh, tag, draft)
     actions = plan(local, existing)
     if set(existing) - set(local) or any(action.kind == REFUSE for action in actions):
         raise ValueError("Draft assets differ; resume using the original workflow artifacts")
     for action in actions:
         if action.kind == UPLOAD:
-            gh.upload(tag, action.path)
+            gh.upload_by_id(upload_url, action.path)
     draft = get_release_by_id(gh, release_id)
-    if (not draft["draft"] or draft["id"] != release_id
-            or {a["name"]: a.get("digest") for a in draft["assets"]} != expected):
+    verify_draft_identity(draft, release_id, tag, owner, builder_sha)
+    if {a["name"]: a.get("digest") for a in draft["assets"]} != expected:
         raise ValueError("Skia draft assets have not verified")
     verify_tag(gh, tag, builder_sha, allow_missing=True)
     result = api(gh, f"repos/{gh.repo}/releases/{draft['id']}", "--method", "PATCH",

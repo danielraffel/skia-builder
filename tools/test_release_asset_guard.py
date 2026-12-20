@@ -13,6 +13,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest.mock import Mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -111,6 +112,19 @@ class GuardEndToEnd(unittest.TestCase):
 
     def tearDown(self):
         self._tmp.cleanup()
+
+    def test_upload_by_id_uses_release_upload_host_and_name(self):
+        gh = guard.Gh(REPO)
+        gh._run = Mock()
+        path = self.tmp / "release asset.zip"
+        path.write_bytes(b"asset")
+        upload_url = "https://uploads.github.com/repos/owner/skia-builder/releases/77/assets{?name,label}"
+        gh.upload_by_id(upload_url, path)
+        gh._run.assert_called_once_with(
+            "api",
+            "https://uploads.github.com/repos/owner/skia-builder/releases/77/assets?name=release%20asset.zip",
+            "--method", "POST", "-H", "Content-Type: application/octet-stream",
+            "--input", str(path))
 
     def local(self, name: str, data: bytes) -> str:
         path = self.out / name

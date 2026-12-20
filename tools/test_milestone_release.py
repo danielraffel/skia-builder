@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -6,6 +7,25 @@ import unittest
 from unittest.mock import Mock, patch
 
 import milestone_release as release
+
+
+class FakeGh:
+    def __init__(self, responses):
+        self.repo = "owner/skia"
+        self.responses = iter(responses)
+        self.calls = []
+        self.uploaded = []
+
+    def _run(self, *args, check=True):
+        self.calls.append(args)
+        return next(self.responses)
+
+    def upload(self, tag, path):
+        self.uploaded.append((tag, path))
+
+
+def completed(payload, returncode=0, stderr=""):
+    return Mock(returncode=returncode, stdout=json.dumps(payload), stderr=stderr)
 
 
 class MilestoneReleaseTests(unittest.TestCase):
@@ -35,6 +55,53 @@ class MilestoneReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different builder commit"):
             release.verify_tag(gh, "chrome/m161", "expected", allow_missing=True)
 
+    def test_publish_uses_by_id_when_list_misses_new_draft(self):
+        with TemporaryDirectory() as tmp:
+            asset_path = Path(tmp) / "release.zip"
+            asset_path.write_bytes(b"release")
+            digest = release.sha256_file(asset_path)
+            draft = dict(id=42, draft=True, tag_name="chrome/m161", assets=[],
+                         target_commitish="f" * 40,
+                         body="Notes\n\n<!-- Built by Skia workflow run 7 -->")
+            complete = dict(draft, assets=[dict(id=9, name=asset_path.name,
+                                                digest="sha256:" + digest)])
+            gh = FakeGh([
+                completed([[]]),
+                completed(draft),
+                completed(draft),
+                completed(complete),
+                completed({"draft": False, "tag_name": "chrome/m161"}),
+            ])
+            with patch.object(release, "verify_tag"), patch.dict(
+                    os.environ, GITHUB_RUN_ID="7", GITHUB_SHA="f" * 40):
+                release.publish(gh, "chrome/m161", "Notes", [asset_path])
+            self.assertEqual(gh.uploaded, [("chrome/m161", asset_path)])
+            by_id_calls = [
+                call for call in gh.calls
+                if call[1] == "repos/owner/skia/releases/42" and "--method" not in call
+            ]
+            self.assertEqual(len(by_id_calls), 2)
+
+    def test_publish_fails_closed_when_by_id_read_stays_404(self):
+        with TemporaryDirectory() as tmp:
+            asset_path = Path(tmp) / "release.zip"
+            asset_path.write_bytes(b"release")
+            draft = dict(id=42, draft=True, tag_name="chrome/m161", assets=[],
+                         target_commitish="f" * 40,
+                         body="Notes\n\n<!-- Built by Skia workflow run 7 -->")
+            gh = FakeGh([
+                completed([[]]),
+                completed(draft),
+                completed({}, returncode=1, stderr="HTTP 404 Not Found"),
+                completed({}, returncode=1, stderr="HTTP 404 Not Found"),
+                completed({}, returncode=1, stderr="HTTP 404 Not Found"),
+            ])
+            with patch.object(release.time, "sleep"), patch.dict(
+                    os.environ, GITHUB_RUN_ID="7", GITHUB_SHA="f" * 40):
+                message = "Could not read Skia draft 42 by id after 3 attempts"
+                with self.assertRaisesRegex(ValueError, message):
+                    release.publish(gh, "chrome/m161", "Notes", [asset_path])
+
     def test_resume_skia_draft_upload(self):
         with TemporaryDirectory() as tmp:
             existing = Path(tmp) / "existing.zip"
@@ -50,7 +117,8 @@ class MilestoneReleaseTests(unittest.TestCase):
             complete = dict(draft, assets=[asset(existing), asset(missing)])
             gh = Mock(repo="owner/skia")
             gh.asset_digest.return_value = release.sha256_file(existing)
-            with (patch.object(release, "find_release", side_effect=[draft, draft, complete]),
+            with (patch.object(release, "find_release", return_value=draft),
+                  patch.object(release, "get_release_by_id", side_effect=[draft, complete]),
                   patch.object(release, "api", return_value=dict(complete, draft=False)) as api,
                   patch.object(release, "verify_tag") as verify_tag,
                   patch.dict(os.environ, GITHUB_RUN_ID="7", GITHUB_SHA="f" * 40)):

@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import time
 from pathlib import Path
 
 from release_asset_guard import Gh, existing_assets, plan, sha256_file, REFUSE, UPLOAD
@@ -20,6 +21,21 @@ def find_release(gh, tag):
     if len(matches) > 1:
         raise ValueError(f"More than one release uses {tag}")
     return matches[0] if matches else None
+
+
+def get_release_by_id(gh, release_id, retries=3, backoff=0.1):
+    endpoint = f"repos/{gh.repo}/releases/{release_id}"
+    for attempt in range(retries):
+        result = gh._run("api", endpoint, check=False)
+        if result.returncode == 0:
+            return json.loads(result.stdout)
+        if "404" not in result.stderr and "Not Found" not in result.stderr:
+            raise ValueError(f"Could not read Skia draft {release_id}: "
+                             f"{result.stderr.strip() or result.stdout.strip()}")
+        if attempt + 1 < retries:
+            time.sleep(backoff * (2 ** attempt))
+    raise ValueError(f"Could not read Skia draft {release_id} by id after "
+                     f"{retries} attempts: GitHub returned 404")
 
 
 def may_build(gh, tag, title, head, run_number=None, reason=""):
@@ -84,7 +100,7 @@ def publish(gh, tag, notes, files, prerelease=False):
     for asset in draft["assets"]:
         if asset["name"] in local and asset.get("state") == "starter" and asset["size"] == 0:
             gh._run("api", "--method", "DELETE", f"repos/{gh.repo}/releases/assets/{asset['id']}")
-    draft = find_release(gh, tag)
+    draft = get_release_by_id(gh, release_id)
     if not draft["draft"] or draft["id"] != release_id:
         raise ValueError("The Skia draft changed before uploads")
     existing = existing_assets(gh, tag, draft)
@@ -94,7 +110,7 @@ def publish(gh, tag, notes, files, prerelease=False):
     for action in actions:
         if action.kind == UPLOAD:
             gh.upload(tag, action.path)
-    draft = find_release(gh, tag)
+    draft = get_release_by_id(gh, release_id)
     if (not draft["draft"] or draft["id"] != release_id
             or {a["name"]: a.get("digest") for a in draft["assets"]} != expected):
         raise ValueError("Skia draft assets have not verified")

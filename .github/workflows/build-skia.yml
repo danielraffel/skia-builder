@@ -1519,9 +1519,9 @@ jobs:
           python3 src/tools/release_asset_guard.py --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" \
             carry-ledger release-notes.md
 
-          args=()
-          if [ "$TEST_MODE" = true ]; then args+=(--prerelease); fi
-          python3 src/tools/milestone_release.py publish "${args[@]}" \
+          set --
+          if [ "$TEST_MODE" = true ]; then set -- --prerelease; fi
+          python3 src/tools/milestone_release.py publish "$@" \
             "$RELEASE_TAG" release-notes.md "${files[@]}"
 
   # Backfill a single ARM64 Windows asset into an existing milestone release

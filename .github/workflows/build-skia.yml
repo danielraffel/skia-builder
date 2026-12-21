@@ -1462,31 +1462,11 @@ jobs:
             --missing-release-ok --defer-new \
             --repin-hint "$REPIN_HINT"
 
-      - name: Write release notes
+      - name: Create release from verified artifacts
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SKIA_RELEASE: ${{ needs.resolve-skia.outputs.tag }}
           RELEASE_REASON: ${{ inputs.release_reason }}
-        run: |
-          set -euo pipefail
-          [[ "$SKIA_RELEASE" =~ ^chrome/m([0-9]+)$ ]]
-          milestone="${BASH_REMATCH[1]}"
-          cat > release-notes.md <<EOF
-          **Matched V8 release:** [V8 builds for M${milestone}](https://github.com/danielraffel/v8-builder/releases?q=v8-m${milestone})
-          Use either release independently, or both as the matched Skia/Dawn/V8 toolchain.
-
-          https://raw.githubusercontent.com/google/skia/${SKIA_RELEASE}/RELEASE_NOTES.md
-          EOF
-          if [ -n "$RELEASE_REASON" ]; then
-            printf '\n**Reason for this release:** %s\n' "$RELEASE_REASON" >> release-notes.md
-          fi
-          # Preserve historical replacement records in regenerated notes.
-          python3 src/tools/release_asset_guard.py --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" \
-            carry-ledger release-notes.md
-
-      - name: Create release from verified artifacts
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_FILES: |
             ./skia-build-mac-universal-gpu-release/skia-build-mac-universal-gpu-release.zip
             ./skia-build-mac-arm64-gpu-release/skia-build-mac-arm64-gpu-release.zip
@@ -1519,9 +1499,29 @@ jobs:
               while IFS= read -r file; do files+=("$file"); done < <(compgen -G "$pattern" || true)
             fi
           done <<< "$RELEASE_FILES"
-          args=()
-          if [ "$TEST_MODE" = true ]; then args+=(--prerelease); fi
-          python3 src/tools/milestone_release.py publish "${args[@]}" \
+          python3 src/tools/release_downloads.py "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" \
+            "$RELEASE_TAG" "$GITHUB_SHA" "${files[@]}" > release-notes.md
+          [[ "$SKIA_RELEASE" =~ ^chrome/m([0-9]+)$ ]]
+          milestone="${BASH_REMATCH[1]}"
+          cat >> release-notes.md <<EOF
+
+          ## Related releases
+
+          **Matched V8 release:** [V8 builds for M${milestone}](https://github.com/danielraffel/v8-builder/releases?q=v8-m${milestone})
+          Add V8 if your app also embeds JavaScript.
+
+          [Upstream Skia release notes](https://raw.githubusercontent.com/google/skia/${SKIA_RELEASE}/RELEASE_NOTES.md)
+          EOF
+          if [ -n "$RELEASE_REASON" ]; then
+            printf '\n**Reason for this release:** %s\n' "$RELEASE_REASON" >> release-notes.md
+          fi
+          # Preserve historical replacement records in regenerated notes.
+          python3 src/tools/release_asset_guard.py --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" \
+            carry-ledger release-notes.md
+
+          set --
+          if [ "$TEST_MODE" = true ]; then set -- --prerelease; fi
+          python3 src/tools/milestone_release.py publish "$@" \
             "$RELEASE_TAG" release-notes.md "${files[@]}"
 
   # Backfill a single ARM64 Windows asset into an existing milestone release

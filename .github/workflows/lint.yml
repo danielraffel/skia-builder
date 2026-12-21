@@ -31,6 +31,8 @@ on:
       - 'tools/test_skia_release_lock.py'
       - 'tools/matched_v8_link.py'
       - 'tools/milestone_release.py'
+      - 'tools/release_downloads.py'
+      - 'tools/test_release_downloads.py'
       - 'tools/test_milestone_release.py'
       - 'tools/test_matched_v8_link.py'
       - '.github/workflows/create-xcframework.yml'
@@ -113,6 +115,7 @@ jobs:
       # Every active build-matrix lane must be uploaded by create-release.
       # Catches the chrome/m150 regression: a lane built but never released.
       - run: python3 tools/check_release_coverage.py
+      - run: python3 tools/test_release_downloads.py
       - run: python3 tools/test_m160_configuration.py
       - run: python3 tools/test_verify_wasm_graphite.py
       - run: sudo apt-get install -y -qq ninja-build

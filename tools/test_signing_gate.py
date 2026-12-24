@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""build-skia.yml may skip signing only in a run that cannot publish."""
+"""build-skia.yml builds what a run asks for, and signs it if it can be published."""
 from __future__ import annotations
 
 import copy
@@ -20,16 +20,52 @@ from test_publish_ref_gate import release_writer_reasons
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/build-skia.yml"
 MAIN = "refs/heads/main"
 SIGNERS = ("attest-apple", "attest-native")
+TRIAL = {"skip_release": True, "test_mode": False, "platforms": "win,win-arm64,wasm",
+         "release_tag": "chrome/m161-attested.4"}
 
 
-def runs(job: dict, inputs: dict, ref: str) -> bool:
-    """Evaluate a job's `if` for a run in which every earlier job did its work."""
-    text = str(job.get("if", "true")).strip().removeprefix("${{").removesuffix("}}")
-    text = re.sub(r"!cancelled\(\)|contains\(fromJSON\('[^']*'\), [\w.-]+\)|needs\.[\w.-]+ == '[^']*'", "True", text)
-    text = re.sub(r"inputs\.(\w+)", lambda match: repr(inputs[match[1]]), text)
-    text = text.replace("github.ref", repr(ref)).replace("&&", " and ").replace("||", " or ")
-    text = re.sub(r"!(?!=)", " not ", text).replace("true", "True")
-    return bool(eval(text.strip(), {"__builtins__": {}}))  # the repository's own workflow
+STATUS_FUNCTION = re.compile(r"\b(?:success|always|cancelled|failure)\(\)")
+
+
+def needed(job: dict) -> list[str]:
+    needs = job.get("needs", [])
+    return [needs] if isinstance(needs, str) else needs
+
+
+def run_results(jobs: dict, inputs: dict, ref: str) -> dict[str, str]:
+    """Each job's result when no step fails, by GitHub's rules.
+
+    A condition without a status function also requires that no job above it,
+    direct or not, was skipped.
+    """
+    results: dict[str, str] = {}
+    untouched: dict[str, bool] = {}
+
+    def visit(name: str) -> None:
+        if name in results:
+            return
+        job = jobs[name]
+        for need in needed(job):
+            visit(need)
+        untouched[name] = all(results[need] == "success" and untouched[need] for need in needed(job))
+        text = str(job.get("if", "true")).strip().removeprefix("${{").removesuffix("}}")
+        allowed = bool(STATUS_FUNCTION.search(text)) or untouched[name]
+        text = text.replace("!cancelled()", "True")
+        text = re.sub(r"needs\.([\w-]+)\.result", lambda m: repr(results[m[1]]), text)
+        text = re.sub(r"needs\.([\w-]+)\.outputs\.proceed",
+                      lambda m: repr("true" if results[m[1]] == "success" else ""), text)
+        text = re.sub(r"contains\(fromJSON\('([^']*)'\), ('[^']*')\)", r"(\2 in \1)", text)
+        text = re.sub(r"contains\(inputs\.(\w+), ('[^']*')\)", lambda m: f"({m[2]} in {inputs[m[1]]!r})", text)
+        text = re.sub(r"inputs\.(\w+)", lambda m: repr(inputs[m[1]]), text)
+        text = text.replace("github.ref", repr(ref)).replace("&&", " and ").replace("||", " or ")
+        text = re.sub(r"!(?!=)", " not ", text)
+        text = re.sub(r"(?<!')\btrue\b(?!')", "True", text)
+        ran = allowed and eval(text.strip(), {"__builtins__": {}})  # the repository's own workflow
+        results[name] = "success" if ran else "skipped"
+
+    for name in jobs:
+        visit(name)
+    return results
 
 
 def dispatches():
@@ -52,15 +88,20 @@ def gate_problems(jobs: dict) -> list[str]:
         found += [f"{name} does not need {signer}" for signer in signers if signer not in jobs[name]["needs"]]
         if re.search(r"\b(always|cancelled|failure)\(\)", str(jobs[name].get("if", ""))):
             found.append(f"{name} can run after a job it needs was skipped")
+        if "!inputs.skip_release &&" not in str(jobs[name].get("if", "")):
+            found.append(f"{name} does not refuse skip_release itself")
     for inputs, ref in dispatches():
-        publishing = [name for name in publishers(jobs) if runs(jobs[name], inputs, ref)]
+        results = run_results(jobs, inputs, ref)
+        if results["build-skia"] != "success":
+            found.append(f"nothing is built: {inputs} {ref}")
+        publishing = [name for name in publishers(jobs) if results[name] == "success"]
         for signer in SIGNERS:
-            signed = runs(jobs[signer], inputs, ref)
+            signed = results[signer] == "success"
             if publishing and not signed:
                 found.append(f"{publishing} would publish without {signer}: {inputs} {ref}")
             if not signed and not (inputs["skip_release"] and ref != MAIN):
                 found.append(f"{signer} is skipped outside a branch trial: {inputs} {ref}")
-        if publishing and not runs(jobs["require-signing"], inputs, ref):
+        if publishing and results["require-signing"] != "success":
             found.append(f"{publishing} would publish without require-signing: {inputs} {ref}")
     return found
 
@@ -73,11 +114,25 @@ class SigningGate(unittest.TestCase):
         self.assertEqual(len(publishers(self.jobs)), 4)
         self.assertEqual(gate_problems(self.jobs), [])
 
-    def test_a_branch_trial_is_not_signed_and_a_main_rebuild_is(self):
-        inputs = {"skip_release": True, "test_mode": False, "platforms": "win,wasm", "release_tag": "chrome/m161"}
-        for signer in SIGNERS:
-            self.assertFalse(runs(self.jobs[signer], inputs, "refs/heads/trial"))
-            self.assertTrue(runs(self.jobs[signer], inputs, MAIN))
+    def test_a_branch_trial_builds_unsigned_and_a_main_rebuild_is_signed(self):
+        for ref, signed in (("refs/heads/trial", "skipped"), (MAIN, "success")):
+            results = run_results(self.jobs, TRIAL, ref)
+            self.assertEqual(results["build-skia"], "success")
+            self.assertEqual({results[signer] for signer in SIGNERS}, {signed})
+            self.assertEqual({results[name] for name in publishers(self.jobs)}, {"skipped"})
+
+    def test_a_full_release_runs_every_job_but_the_backfills(self):
+        results = run_results(self.jobs, {**TRIAL, "platforms": "all", "skip_release": False}, MAIN)
+        self.assertEqual({name for name, result in results.items() if result == "skipped"},
+                         {name for name in self.jobs if name.endswith("-backfill")})
+
+    def test_a_skipped_job_skips_those_below_it(self):
+        # Run 51653914831: these conditions built nothing, and the run passed.
+        self.jobs["select-matrix"]["if"] = "needs.resolve-skia.outputs.proceed == 'true'"
+        del self.jobs["build-skia"]["if"]
+        results = run_results(self.jobs, TRIAL, "refs/heads/trial")
+        self.assertEqual([name for name, result in results.items() if result == "success"], ["resolve-skia"])
+        self.assertNotEqual(gate_problems(self.jobs), [])
 
     def test_a_weakened_gate_is_caught(self):
         def edit(job, old, new):

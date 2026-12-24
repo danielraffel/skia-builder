@@ -168,9 +168,12 @@ jobs:
           name: skia-release-lock
           path: skia-release-lock.json
 
+  # Only a full release from main runs release-preflight. GitHub skips every job
+  # below a skipped one unless its condition calls a status function, so the
+  # build and signing jobs call !cancelled() and name the results they need.
   select-matrix:
     needs: resolve-skia
-    if: needs.resolve-skia.outputs.proceed == 'true'
+    if: ${{ !cancelled() && needs.resolve-skia.outputs.proceed == 'true' }}
     runs-on: ubuntu-24.04
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
@@ -214,6 +217,7 @@ jobs:
 
   build-skia:
     needs: [resolve-skia, select-matrix]
+    if: ${{ !cancelled() && needs.select-matrix.result == 'success' }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.select-matrix.outputs.matrix) }}
@@ -892,7 +896,7 @@ jobs:
     # none: it can never publish. A main run with skip_release still signs,
     # because rebind-provenance.yml and publish-apple-build.yml publish from it.
     needs: build-skia
-    if: ${{ !(inputs.skip_release && github.ref != 'refs/heads/main') }}
+    if: ${{ !cancelled() && needs.build-skia.result == 'success' && !(inputs.skip_release && github.ref != 'refs/heads/main') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -1134,7 +1138,7 @@ jobs:
   # portable-linux-arm64 job is the tracked follow-up.)
   portable-linux-x64:
     needs: resolve-skia
-    if: ${{ needs.resolve-skia.outputs.proceed == 'true' && (inputs.platforms == 'all' || contains(inputs.platforms, 'linux')) }}
+    if: ${{ !cancelled() && needs.resolve-skia.outputs.proceed == 'true' && (inputs.platforms == 'all' || contains(inputs.platforms, 'linux')) }}
     runs-on: ubuntu-24.04
     container:
       image: ubuntu@sha256:74b12b11ffa550fba1929ad4d8d16533c34f6612728469671afba1b03b66881c # ubuntu:22.04

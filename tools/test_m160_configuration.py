@@ -176,6 +176,18 @@ class BuildConfigurationTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "requires Skia M160"):
                     script.configure_skia()
 
+    def test_browser_builds_compile_longjmp_to_wasm(self):
+        for variant in ("gpu", "gpu-simd", "graphite-webgpu"):
+            with self.subTest(variant=variant):
+                script = build_skia.SkiaBuildScript()
+                script.platform, script.variant = "wasm", variant
+                with patch.object(build_skia.subprocess, "run") as run:
+                    script.generate_gn_args("wasm32")
+                for gn_args in (run.call_args.args[0][3], script.generate_gn_args_summary("wasm32")):
+                    flags = [line for line in gn_args.splitlines() if line.strip().startswith("extra_cflags = ")]
+                    self.assertEqual(len(flags), 1)
+                    self.assertIn('"-sSUPPORT_LONGJMP=wasm"', flags[0])
+
     def test_graphite_gn_summary_assigns_extra_flags_once(self):
         script = build_skia.SkiaBuildScript()
         script.platform, script.variant = "wasm", "graphite-webgpu"

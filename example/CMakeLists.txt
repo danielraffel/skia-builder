@@ -156,7 +156,7 @@ if(EMSCRIPTEN)
         "-sINITIAL_MEMORY=128MB"
         "-sWASM=1"
         "-sSTRICT=1"
-        "-f wasm-exceptions"
+        "-fwasm-exceptions"
         "-sERROR_ON_UNDEFINED_SYMBOLS=0"
         "-sFORCE_FILESYSTEM=1"
         "-sEXPORTED_RUNTIME_METHODS=['FS','ccall','cwrap']"

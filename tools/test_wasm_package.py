@@ -20,6 +20,17 @@ PROBE_CONSUMER = '''
 extern "C" int probe();
 int main() { int v = probe(); std::printf("%d\\n", v); return v == 7 ? 0 : 1; }
 '''
+# Fails unless a longjmp out of the archive returns to its setjmp.
+JUMP_CONSUMER = '''
+extern "C" int jump();
+int main() { try { throw 1; } catch (int) { return jump() == 7 ? 0 : 1; } return 1; }
+'''
+JUMP_SOURCE = '''
+#include <setjmp.h>
+static jmp_buf where;
+__attribute__((noinline)) static void leave() { longjmp(where, 7); }
+extern "C" int jump() { int v = setjmp(where); if (!v) leave(); return v; }
+'''
 MISSING_CONSUMER = '''
 extern "C" int not_in_any_archive();
 int main() { return not_in_any_archive(); }
@@ -238,10 +249,42 @@ class LinkAndRunTests(unittest.TestCase):
             bundle.write(lib, "wasm/lib/Release/libprobe.a")
         return archive
 
-    def check(self, archive, variant, consumer=PROBE_CONSUMER):
+    def check(self, archive, variant, consumer=PROBE_CONSUMER, exceptions_consumer=PROBE_CONSUMER):
         with tempfile.TemporaryDirectory() as inc:
             return tool.check(EMCC, archive, variant, consumer, NODE, Path(inc),
-                              expected=("libprobe.a",), backends=(), whole_flags=())
+                              expected=("libprobe.a",), backends=(), whole_flags=(),
+                              exceptions_consumer=exceptions_consumer)
+
+    def jump_package(self, root: Path, *flags: str) -> Path:
+        archive = self.package(root, False)
+        (root / "jump.cpp").write_text(JUMP_SOURCE)
+        subprocess.run([EMCC, "-c", *flags, str(root / "jump.cpp"), "-o", str(root / "jump.o")],
+                       check=True, capture_output=True)
+        subprocess.run([EMCC.replace("emcc", "emar"), "rcs", str(root / "libjump.a"), str(root / "jump.o")],
+                       check=True, capture_output=True)
+        with zipfile.ZipFile(archive, "a") as bundle:
+            bundle.write(root / "libjump.a", "wasm/lib/Release/libjump.a")
+        return archive
+
+    def test_a_longjmp_through_javascript_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            problems = self.check(self.jump_package(Path(tmp)), "scalar")
+            self.assertTrue(problems and "longjmp through JavaScript" in problems[0], problems)
+            self.assertIn("libjump.a:jump.o", problems[0])
+
+    def test_a_wasm_longjmp_works_beside_wasm_exceptions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = self.jump_package(Path(tmp), "-sSUPPORT_LONGJMP=wasm")
+            self.assertEqual(self.check(archive, "scalar", exceptions_consumer=JUMP_CONSUMER), [])
+
+    def test_a_failing_exceptions_consumer_is_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = self.package(Path(tmp), False)
+            for consumer, message in ((MISSING_CONSUMER, "linking a program with WebAssembly exceptions"),
+                                      ("int main() { return 1; }", "failed to run")):
+                with self.subTest(message=message):
+                    problems = self.check(archive, "scalar", exceptions_consumer=consumer)
+                    self.assertTrue(problems and message in problems[0], problems)
 
     def test_a_simd_tag_without_simd_instructions_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:

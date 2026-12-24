@@ -596,7 +596,7 @@ jobs:
           emxx="$source_root/third_party/externals/emsdk/upstream/emscripten/em++"
           port="$source_root/third_party/dawn/skia_emdawnwebgpu.py"
           mapfile -t libs < <(find "build/${{ matrix.platform }}-${{ matrix.variant }}" -name '*.a' -print)
-          "$emxx" -std=c++20 -fno-exceptions -fno-rtti -pthread -Ibuild/include \
+          "$emxx" -std=c++20 -fno-exceptions -fno-rtti -sSUPPORT_LONGJMP=wasm -pthread -Ibuild/include \
             -DSK_TRIVIAL_ABI='[[clang::trivial_abi]]' \
             example/main-wasm-graphite.cpp "${libs[@]}" \
             --use-port="$port" -sERROR_ON_UNDEFINED_SYMBOLS=1 \

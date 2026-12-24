@@ -266,6 +266,10 @@ must have identical bytes; changed archives are refused:
 gh workflow run build-skia.yml -f skia_branch=chrome/m158 -f release_tag=chrome/m158 -f platforms=linux
 ```
 
+### Linking the Wasm archives
+
+The Wasm archives compile `longjmp` to WebAssembly instead of JavaScript. Link them with `-fwasm-exceptions`, or with `-sSUPPORT_LONGJMP=wasm` in a program without exceptions. A program built with `-fexceptions` cannot link them. The result needs Chrome 95, Firefox 100 or Safari 15.2.
+
 ### Provenance for Linux, Windows and Wasm archives
 
 Linux, Windows and Wasm archives publish provenance records beside each ZIP. Each record binds to that ZIP's SHA-256.

@@ -27,6 +27,7 @@ REQUIRED = {
     "Dawn": re.compile(r"\bskgpu::graphite::ContextFactory::MakeDawn\("),
     "webgpu": re.compile(r"^\s+U wgpu[A-Z][A-Za-z0-9_]+$", re.MULTILINE),
 }
+JS_LONGJMP = re.compile(r"\bemscripten_longjmp\b")
 METADATA_PATH = "build/wasm-graphite-webgpu/metadata.json"
 
 
@@ -104,6 +105,8 @@ def verify(archive: Path, metadata: Path) -> list[str]:
     found = [name for name, pattern in FORBIDDEN if pattern.search(text)]
     if found:
         problems.append("forbidden Ganesh/GL symbols: " + ", ".join(found))
+    if JS_LONGJMP.search(text):
+        problems.append("the archive calls longjmp through JavaScript; build it with -sSUPPORT_LONGJMP=wasm")
     return problems
 
 

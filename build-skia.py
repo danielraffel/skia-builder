@@ -383,6 +383,9 @@ PLATFORM_GN_ARGS = {
     skia_enable_fontmgr_custom_empty = true
     skia_use_freetype_woff2 = true
     skia_enable_skshaper = true
+    # Without this, Skia's libpng and libjpeg call longjmp through JavaScript,
+    # and a program built with -fwasm-exceptions cannot link the archive.
+    extra_cflags = ["-sSUPPORT_LONGJMP=wasm"]
     """,
 
     # Graphite's WebGPU backend is a separate wasm producer.  Keeping the
@@ -423,7 +426,7 @@ PLATFORM_GN_ARGS = {
     skia_enable_fontmgr_custom_directory = false
     skia_enable_fontmgr_custom_embedded = true
     skia_enable_fontmgr_custom_empty = true
-    extra_cflags = ["-fno-exceptions", "-fno-rtti"]
+    extra_cflags = ["-fno-exceptions", "-fno-rtti", "-sSUPPORT_LONGJMP=wasm"]
     extra_cflags_cc = ["-fno-exceptions", "-fno-rtti"]
     """,
 

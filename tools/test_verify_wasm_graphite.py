@@ -48,6 +48,10 @@ class GraphiteVerifierTests(unittest.TestCase):
                 with self.subTest(symbol=symbol), patch.object(verify_wasm_graphite, "symbols", return_value=listing):
                     problems = verify_wasm_graphite.verify(archive, metadata)
                     self.assertIn(f"forbidden Ganesh/GL symbols: {label}", problems)
+            js_longjmp = GRAPHITE_SYMBOLS + "         U emscripten_longjmp\n"
+            with patch.object(verify_wasm_graphite, "symbols", return_value=js_longjmp):
+                problems = verify_wasm_graphite.verify(archive, metadata)
+                self.assertTrue(any("longjmp through JavaScript" in problem for problem in problems), problems)
             without_import = GRAPHITE_SYMBOLS.splitlines()[0]
             with patch.object(verify_wasm_graphite, "symbols", return_value=without_import):
                 problems = verify_wasm_graphite.verify(archive, metadata)

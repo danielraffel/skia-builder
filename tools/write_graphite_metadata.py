@@ -77,7 +77,7 @@ def main() -> int:
         "patched": True,
         "patches": [{"file": patch.name, "sha256": digest(patch)}],
         "gn_args": {**effective_args, "effective_text": effective_args_text},
-        "compile_flags": ["-fno-exceptions", "-fno-rtti"],
+        "compile_flags": ["-fno-exceptions", "-fno-rtti", "-sSUPPORT_LONGJMP=wasm"],
         "defines": ["__EMSCRIPTEN__"],
         "asyncify": False,
         "jspi": False,

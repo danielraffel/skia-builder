@@ -8,6 +8,10 @@ archive must contain real SIMD instructions (a ``+simd128`` feature tag alone
 proves nothing), and the scalar archive must contain neither the tag nor an
 instruction.
 
+Browser programs may use WebAssembly exceptions, so the check also refuses
+archives that call longjmp through JavaScript, and decodes a corrupt PNG in a
+program built with ``-fwasm-exceptions``: libpng reports errors with longjmp.
+
     check_wasm_package.py --emcc <emcc> --archive <name>.zip --variant simd|scalar
 """
 from __future__ import annotations
@@ -34,6 +38,50 @@ int main() {
     auto animation = skottie::Animation::Builder().make(json, sizeof(json) - 1);
     if (!animation) { std::puts("skottie: parse failed"); return 1; }
     std::puts("skottie: ok");
+    return 0;
+}
+'''
+
+EXCEPTIONS_CONSUMER = r'''
+#include "include/codec/SkCodec.h"
+#include "include/codec/SkPngDecoder.h"
+#include "include/core/SkBitmap.h"
+#include "include/core/SkData.h"
+#include "include/core/SkStream.h"
+#include "include/encode/SkPngEncoder.h"
+#include <cstdint>
+#include <cstdio>
+#include <stdexcept>
+#include <string>
+static int decode(const std::string& png) {
+    SkCodec::Result opened;
+    auto codec = SkPngDecoder::Decode(SkData::MakeWithCopy(png.data(), png.size()), &opened);
+    if (!codec) return -1;
+    SkBitmap out;
+    out.allocPixels(codec->getInfo());
+    return codec->getPixels(out.info(), out.getPixels(), out.rowBytes());
+}
+int main() {
+    bool caught = false;
+    try { throw std::runtime_error("x"); } catch (const std::exception&) { caught = true; }
+    if (!caught) { std::puts("exceptions: not caught"); return 1; }
+    SkBitmap image;
+    image.allocN32Pixels(64, 64);
+    for (int y = 0; y < 64; ++y)
+        for (int x = 0; x < 64; ++x)
+            *image.getAddr32(x, y) = 0xFF000000u | (uint32_t(x * y) * 2654435761u >> 8);
+    SkDynamicMemoryWStream stream;
+    if (!SkPngEncoder::Encode(&stream, image.pixmap(), {})) { std::puts("png: encode failed"); return 1; }
+    auto data = stream.detachAsData();
+    std::string png(static_cast<const char*>(data->data()), data->size());
+    if (decode(png) != SkCodec::kSuccess) { std::puts("png: intact image refused"); return 1; }
+    png.replace(png.size() / 3, 200, 200, char(0x5a));
+    int corrupt = decode(png);
+    if (corrupt != SkCodec::kErrorInInput && corrupt != SkCodec::kIncompleteInput) {
+        std::printf("png: corrupt image gave result %d\n", corrupt);
+        return 1;
+    }
+    std::puts("png: ok");
     return 0;
 }
 '''
@@ -233,6 +281,12 @@ def simd_members(libs: list[Path], objdump: str) -> tuple[list[str], list[str]]:
     return tagged, executing
 
 
+def js_longjmp_members(libs: list[Path]) -> list[str]:
+    """Object members that call longjmp through JavaScript."""
+    return [f"{lib.name}:{name}" for lib in libs for name, body in archive_members(lib)
+            if b"emscripten_longjmp" in body]
+
+
 def include_root(root: Path) -> Path:
     found = next(root.rglob("modules/skottie/include/Skottie.h"), None)
     if found is None:
@@ -268,7 +322,8 @@ def extract_package(archive: Path, destination: Path) -> None:
 def check(emcc: str, archive: Path, variant: str, consumer: str = CONSUMER,
           node: str = "node", include: Path | None = None,
           expected: tuple[str, ...] = EXPECTED_LIBS, backends: tuple[str, ...] = UNICODE_BACKENDS,
-          whole_flags: tuple[str, ...] = WHOLE_ARCHIVE_FLAGS) -> list[str]:
+          whole_flags: tuple[str, ...] = WHOLE_ARCHIVE_FLAGS,
+          exceptions_consumer: str = EXCEPTIONS_CONSUMER) -> list[str]:
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         try:
@@ -284,11 +339,18 @@ def check(emcc: str, archive: Path, variant: str, consumer: str = CONSUMER,
             missing.append(" or ".join(backends))
         if missing:
             return [f"{archive.name} lacks {', '.join(missing)}"]
+        try:
+            js_longjmp = js_longjmp_members(libs)
+        except ValueError as error:
+            return [str(error)]
+        if js_longjmp:
+            return [f"{archive.name} has {len(js_longjmp)} member(s) that call longjmp through JavaScript, "
+                    f"for example {js_longjmp[:3]}; build them with -sSUPPORT_LONGJMP=wasm"]
         (work / "consumer.cpp").write_text(consumer)
         # Skia's Wasm producer builds with is_trivial_abi; the consumer must
         # pass sk_sp by value the same way.
         emxx = resolve_emxx(emcc)
-        command = [emxx, "-std=c++20", "-O1", "-DSK_TRIVIAL_ABI=[[clang::trivial_abi]]", f"-I{include or include_root(work / 'pkg')}",
+        command = [emxx, "-std=c++20", "-O1", "-sSUPPORT_LONGJMP=wasm", "-DSK_TRIVIAL_ABI=[[clang::trivial_abi]]", f"-I{include or include_root(work / 'pkg')}",
                    str(work / "consumer.cpp"), "-Wl,--start-group", *map(str, libs), "-Wl,--end-group",
                    "-sERROR_ON_UNDEFINED_SYMBOLS=1", "-sALLOW_MEMORY_GROWTH=1",
                    "-o", str(work / "consumer.js")]
@@ -298,7 +360,7 @@ def check(emcc: str, archive: Path, variant: str, consumer: str = CONSUMER,
         # Skia repeats some definitions across archives. Allow those while
         # force-linking every member to catch unresolved references.
         whole = subprocess.run(
-            [emxx, "-std=c++20", "-O0", "-DSK_TRIVIAL_ABI=[[clang::trivial_abi]]", str(work / "consumer.cpp"),
+            [emxx, "-std=c++20", "-O0", "-sSUPPORT_LONGJMP=wasm", "-DSK_TRIVIAL_ABI=[[clang::trivial_abi]]", str(work / "consumer.cpp"),
              f"-I{include or include_root(work / 'pkg')}", "-Wl,--whole-archive", *map(str, libs),
              "-Wl,--no-whole-archive", "-Wl,--no-gc-sections", "-sERROR_ON_UNDEFINED_SYMBOLS=1", "-sALLOW_MEMORY_GROWTH=1",
              "-Wl,--allow-multiple-definition", *whole_flags, "-o", str(work / "whole.js")], capture_output=True, text=True)
@@ -307,6 +369,19 @@ def check(emcc: str, archive: Path, variant: str, consumer: str = CONSUMER,
         ran = subprocess.run([node, str(work / "consumer.js")], capture_output=True, text=True, timeout=120)
         if ran.returncode:
             return [f"the consumer linked against {archive.name} failed to run:\n{ran.stdout}{ran.stderr}"]
+        (work / "exceptions.cpp").write_text(exceptions_consumer)
+        built = subprocess.run(
+            [emxx, "-std=c++20", "-O1", "-fwasm-exceptions", "-DSK_TRIVIAL_ABI=[[clang::trivial_abi]]",
+             f"-I{include or include_root(work / 'pkg')}", str(work / "exceptions.cpp"),
+             "-Wl,--start-group", *map(str, libs), "-Wl,--end-group", "-sERROR_ON_UNDEFINED_SYMBOLS=1",
+             "-sALLOW_MEMORY_GROWTH=1", "-o", str(work / "exceptions.js")], capture_output=True, text=True)
+        if built.returncode:
+            return [f"linking a program with WebAssembly exceptions against {archive.name} failed:\n"
+                    f"{built.stderr[-4000:]}"]
+        ran = subprocess.run([node, str(work / "exceptions.js")], capture_output=True, text=True, timeout=120)
+        if ran.returncode:
+            return [f"the program with WebAssembly exceptions linked against {archive.name} failed to run:\n"
+                    f"{ran.stdout}{ran.stderr}"]
         try:
             objdump = resolve_objdump(emcc)
             tagged, executing = simd_members(libs, objdump)

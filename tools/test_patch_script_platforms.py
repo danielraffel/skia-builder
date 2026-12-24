@@ -8,11 +8,15 @@ import io
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "patches"))
+import apply_windows_exceptions  # noqa: E402
+
 spec = importlib.util.spec_from_file_location("build_skia", ROOT / "build-skia.py")
 build_skia = importlib.util.module_from_spec(spec)
 assert spec.loader is not None
@@ -35,7 +39,7 @@ class PatchScriptPlatformTests(unittest.TestCase):
         for name in windows:
             self.assertEqual(build_skia.PATCH_SCRIPT_PLATFORMS[name], {"win"}, name)
 
-    def run_patches(self, platform: str) -> bytes:
+    def run_patches(self, platform: str, exceptions_source: bool = True) -> bytes:
         tmp = Path(tempfile.mkdtemp(prefix="skia-patches-"))
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         features = tmp / "include" / "private" / "SkFeatures.h"
@@ -44,6 +48,11 @@ class PatchScriptPlatformTests(unittest.TestCase):
         dawn = tmp / "third_party/externals/dawn/src/dawn/native/metal/ShaderModuleMTL.mm"
         dawn.parent.mkdir(parents=True)
         dawn.write_text("    NSRef<MTLCompileOptions> compileOptions = AcquireNSRef([[MTLCompileOptions alloc] init]);\n")
+        if platform == "win" and exceptions_source:
+            for name, edits in apply_windows_exceptions.EDITS.items():
+                path = tmp / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("".join(old for old, _ in edits))
         script = build_skia.SkiaBuildScript.__new__(build_skia.SkiaBuildScript)
         script.platform = platform
         cwd = os.getcwd()
@@ -72,6 +81,10 @@ class PatchScriptPlatformTests(unittest.TestCase):
         # Control: the same tree, patched for Windows, does change.
         patched = self.run_patches("win").decode()
         self.assertIn("defined(_M_X64) && !defined(_M_ARM64EC)", patched)
+
+    def test_a_failed_windows_exceptions_patch_stops_the_build(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.run_patches("win", exceptions_source=False)
 
     def test_graphite_patch_failure_is_fatal(self):
         tmp = Path(tempfile.mkdtemp(prefix="skia-graphite-patch-"))

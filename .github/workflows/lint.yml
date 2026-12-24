@@ -17,6 +17,8 @@ on:
       - 'patches/test_apply_dawn_ios_visionos.py'
       - 'patches/apply_dawn_windows_arm64_vector_stl.py'
       - 'patches/test_apply_dawn_windows_arm64_vector_stl.py'
+      - 'patches/apply_windows_exceptions.py'
+      - 'patches/test_apply_windows_exceptions.py'
       - 'tools/check_release_coverage.py'
       - 'tools/skia_matrix.json'
       - 'tools/test_m160_configuration.py'
@@ -137,6 +139,7 @@ jobs:
       - run: python3 patches/test_apply_dawn_macos_msl_version.py
       - run: python3 patches/test_apply_dawn_ios_visionos.py
       - run: python3 patches/test_apply_dawn_windows_arm64_vector_stl.py
+      - run: python3 patches/test_apply_windows_exceptions.py
       - run: python3 tools/test_skia_release_lock.py
       - run: python3 tools/test_matched_v8_link.py
       - run: python3 tools/test_milestone_release.py

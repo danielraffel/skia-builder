@@ -9,7 +9,9 @@ what a consumer relies on and cannot easily see from the outside:
   (``write_windows_toolchain_provenance.validate_receipt``);
 * every static library under ``lib/<Config>/<arch>/`` holds objects for that
   architecture only (COFF machine field), so an x64 library can never ship in
-  the ARM64 asset or vice versa.
+  the ARM64 asset or vice versa;
+* the libraries were built with C++ exceptions, so their copies of MSVC's
+  exception classes match those of the programs that link them.
 
 Archives for other platforms are skipped.  Exit status is non-zero when any
 Windows archive fails.
@@ -32,6 +34,26 @@ NAME_RE = re.compile(r"^skia-build-win-(?P<arch>arm64|arm64ec|x64)-(?P<variant>[
 MACHINES = {0x8664: "x64", 0xAA64: "arm64", 0xA641: "arm64ec", 0x014C: "x86", 0x01C4: "arm"}
 AR_MAGIC = b"!<arch>\n"
 SPECIAL_MEMBERS = {"/", "//", "/<ECSYMBOLS>/", "/<HYBRIDMAP>/"}
+
+
+# MSVC's base class for exceptions under _HAS_EXCEPTIONS=0, and nowhere else.
+NO_EXCEPTIONS_MARKER = b"exception@stdext"
+# What a build with exceptions references. std::exception copies its message
+# through the first; /EHsc unwinds through the second. Dawn's shader compiler
+# always sets /EHsc, so only skia.lib can prove that one.
+EXCEPTIONS_MARKERS = {"dawn_combined.lib": b"__std_exception_copy", "skia.lib": b"__CxxFrameHandler"}
+
+
+def markers_in(stream, markers: list[bytes]) -> set[bytes]:
+    """Which of ``markers`` occur anywhere in ``stream``."""
+    found: set[bytes] = set()
+    keep = max(map(len, markers)) - 1
+    tail = b""
+    while chunk := stream.read(1 << 20):
+        window = tail + chunk
+        found.update(marker for marker in markers if marker in window)
+        tail = window[-keep:]
+    return found
 
 
 def coff_machines(stream) -> Counter:
@@ -101,6 +123,13 @@ def check_archive(path: Path) -> list[str]:
                 problems.append(f"{name}: no {arch} objects (found {dict(machines)})")
             elif foreign:
                 problems.append(f"{name}: objects for other machines {foreign}")
+            required = EXCEPTIONS_MARKERS.get(name.rsplit("/", 1)[-1])
+            with archive.open(name) as stream:
+                found = markers_in(stream, [NO_EXCEPTIONS_MARKER, *([required] if required else [])])
+            if NO_EXCEPTIONS_MARKER in found:
+                problems.append(f"{name}: built with _HAS_EXCEPTIONS=0")
+            if required and required not in found:
+                problems.append(f"{name}: built without exceptions (no {required.decode()})")
     return problems
 
 

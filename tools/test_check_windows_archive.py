@@ -15,8 +15,8 @@ import check_windows_archive as cwa  # noqa: E402
 ARM64, ARM64EC, X64 = 0xAA64, 0xA641, 0x8664
 
 
-def coff_object(machine: int) -> bytes:
-    return struct.pack("<HHIIIHH", machine, 0, 0, 0, 0, 0, 0)
+def coff_object(machine: int, symbols: bytes = b"__CxxFrameHandler4") -> bytes:
+    return struct.pack("<HHIIIHH", machine, 0, 0, 0, 0, 0, 0) + symbols
 
 
 def anon_object(machine: int) -> bytes:
@@ -112,6 +112,36 @@ class CheckWindowsArchive(unittest.TestCase):
         problems = cwa.check_archive(path)
         self.assertTrue(any("no static libraries" in p for p in problems), problems)
         self.assertTrue(any("outside" in p for p in problems), problems)
+
+    def exceptions_problems(self, **symbols):
+        libs = {"skia": b"__CxxFrameHandler4", "dawn_combined": b"__std_exception_copy", **symbols}
+        path = self.archive("skia-build-win-x64-gpu-release.zip",
+                            {f"build/win-gpu/lib/Release/x64/{name}.lib": lib(coff_object(X64, text))
+                             for name, text in libs.items()},
+                            receipt("x64"))
+        return cwa.check_archive(path)
+
+    def test_libraries_built_with_exceptions_pass(self):
+        self.assertEqual(self.exceptions_problems(svg=b""), [])
+
+    def test_a_library_built_without_exceptions_fails(self):
+        for name in ("skia", "dawn_combined", "svg"):
+            with self.subTest(name=name):
+                symbols = b"__CxxFrameHandler4 __std_exception_copy ??0exception@stdext@@QEAA@XZ"
+                problems = self.exceptions_problems(**{name: symbols})
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn(f"{name}.lib: built with _HAS_EXCEPTIONS=0", problems[0])
+
+    def test_a_library_without_exception_support_fails(self):
+        for name in ("skia", "dawn_combined"):
+            with self.subTest(name=name):
+                problems = self.exceptions_problems(**{name: b""})
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn(f"{name}.lib: built without exceptions", problems[0])
+
+    def test_markers_are_found_across_read_boundaries(self):
+        data = b"x" * ((1 << 20) - 5) + cwa.NO_EXCEPTIONS_MARKER
+        self.assertEqual(cwa.markers_in(io.BytesIO(data), [cwa.NO_EXCEPTIONS_MARKER]), {cwa.NO_EXCEPTIONS_MARKER})
 
     def test_missing_receipt_fails(self):
         path = self.archive("skia-build-win-arm64-gpu-release.zip",

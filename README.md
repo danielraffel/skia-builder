@@ -120,7 +120,8 @@ against the `cl.exe` GN wrote into `toolchain.ninja`. A receipt that records
 `unknown` or a compiler error instead of a version fails the build, and
 `tools/check_windows_archive.py` re-checks every Windows archive before it is
 published: the receipt must be valid for the archive's architecture and
-configuration, and every `.lib` must contain objects for that architecture only.
+configuration, and every `.lib` must contain objects for that architecture only
+and be built with C++ exceptions.
 
 ## Minimum OS versions (deployment targets)
 

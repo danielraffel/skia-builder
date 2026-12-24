@@ -237,7 +237,14 @@ PATCH_SCRIPT_PLATFORMS = {
     "apply_dawn_windows_arm64_vector_stl.py": {"win"},
     "apply_skia_windows_arm64ec_archive_flags.py": {"win"},
     "apply_windows_arm64ec_avx.py": {"win"},
+    "apply_windows_exceptions.py": {"win"},
 }
+
+# A changed Skia or Dawn source must stop these builds, not ship them unfixed.
+# Without the first, plugin hosts on an older macOS SDK show black editors.
+# Without the second, Windows archives replace std::runtime_error in the
+# programs that link them.
+REQUIRED_PATCH_SCRIPTS = {"apply_dawn_macos_msl_version.py", "apply_windows_exceptions.py"}
 
 # Directories to package
 PACKAGE_DIRS = [
@@ -1677,9 +1684,7 @@ skia_enable_svg = false
                 subprocess.run([sys.executable, str(patch_script), str(SKIA_SRC_DIR)], check=True)
                 colored_print(f"  Ran {patch_script.name} successfully.", Colors.OKGREEN)
             except subprocess.CalledProcessError as e:
-                # This patch prevents black editors in older-SDK plugin hosts.
-                # A changed Dawn source must stop publication, not ship unfixed.
-                if patch_script.name == "apply_dawn_macos_msl_version.py":
+                if patch_script.name in REQUIRED_PATCH_SCRIPTS:
                     raise
                 colored_print(f"  Warning: Failed to run {patch_script.name}: {e}", Colors.WARNING)
 

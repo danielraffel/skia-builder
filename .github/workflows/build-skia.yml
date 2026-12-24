@@ -921,7 +921,11 @@ jobs:
   attest-apple:
     # Runs in test mode too (and finds nothing to attest), so the release job
     # that needs it is never skipped by it.
+    # A signature is a permanent public record, so a trial from a branch makes
+    # none: it can never publish. A main run with skip_release still signs,
+    # because rebind-provenance.yml and publish-apple-build.yml publish from it.
     needs: build-skia
+    if: ${{ !(inputs.skip_release && github.ref != 'refs/heads/main') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -1008,7 +1012,7 @@ jobs:
   # dispatch builds no Linux), so this job waits for it without requiring it.
   attest-native:
     needs: [resolve-skia, build-skia, portable-linux-x64]
-    if: ${{ !cancelled() && needs.build-skia.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.portable-linux-x64.result) }}
+    if: ${{ !cancelled() && needs.build-skia.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.portable-linux-x64.result) && !(inputs.skip_release && github.ref != 'refs/heads/main') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -1135,6 +1139,24 @@ jobs:
         with:
           name: skia-build-native-attestation
           path: attestation/*.sigstore.json
+
+  # A run that may publish must have signed. If a signing job were skipped, the
+  # publish jobs that need it would be skipped too, and the run would pass.
+  require-signing:
+    if: ${{ !cancelled() && !inputs.skip_release && github.ref == 'refs/heads/main' && needs.resolve-skia.outputs.proceed == 'true' }}
+    needs: [resolve-skia, build-skia, attest-apple, attest-native]
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Require both signing jobs
+        env:
+          APPLE: ${{ needs.attest-apple.result }}
+          NATIVE: ${{ needs.attest-native.result }}
+        run: |
+          if [ "$APPLE" != success ] || [ "$NATIVE" != success ]; then
+            echo "::error::this run may publish, but signing did not succeed (attest-apple: $APPLE, attest-native: $NATIVE)"
+            exit 1
+          fi
 
   # Portable Linux x64 Skia+Dawn, built in an Ubuntu 22.04 container so the shipped
   # libskia.a / libdawn_combined.a carry a glibc 2.34 floor (loadable on Ubuntu 22.04+,
@@ -1495,6 +1517,10 @@ jobs:
           fi
           python3 src/tools/archive_licenses.py check "${archives[0]}" \
             --manifest ./skia-build-wasm-wasm32-graphite-webgpu-release/provenance-assets/*.legal-manifest.sha256-*.json
+
+      - name: Require a signature for every archive
+        if: ${{ !inputs.test_mode }}
+        run: python3 src/tools/require_signed_archives.py --artifacts .
 
       # Re-running a release for an existing tag must not change published
       # bytes that consumers pinned.  Identical assets are skipped, new assets

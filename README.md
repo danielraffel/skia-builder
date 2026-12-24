@@ -284,7 +284,9 @@ When a matrix job or draft upload fails, rerun failed jobs on the original
 workflow run to reuse successful platform artifacts. If fixing a failed build
 requires a new builder commit, dispatch the same milestone from the updated main
 with a `release_reason`. To investigate one platform in isolation, use its
-selector with `skip_release=true`.
+selector with `skip_release=true`. From a branch, such a run does not sign its
+archives, because each signature is a permanent public record. A run that may
+publish fails unless every archive is signed.
 
 ### Automatic Skia Updates
 

@@ -54,6 +54,8 @@ on:
       - 'tools/rebind_provenance.py'
       - 'tools/test_rebind_workflow.py'
       - 'tools/test_attest_subjects.py'
+      - 'tools/require_signed_archives.py'
+      - 'tools/test_signing_gate.py'
       - 'tools/write_linux_toolchain_receipt.py'
       - 'tools/stage_windows_receipt.py'
       - 'tools/archive_cell.py'
@@ -160,6 +162,8 @@ jobs:
       - run: python3 tools/test_rebind_workflow.py
       - run: python3 tools/test_prepare_apple_publication.py
       - run: python3 tools/test_attest_subjects.py
+      # Only a run that cannot publish may skip signing.
+      - run: python3 tools/test_signing_gate.py
       # Linux and Windows archives publish the same records; the receipts and the
       # non-Mach-O archive reader are tested on fixtures.
       - run: python3 tools/test_native_provenance.py

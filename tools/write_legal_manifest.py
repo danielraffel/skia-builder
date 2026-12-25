@@ -73,6 +73,7 @@ BUILDER_METADATA = {
     "msvc-toolchain.json",
     "metadata.json",
     "dawn_graphite_webgpu_emscripten.patch",
+    "graphite_wasm_storage_and_immediates.patch",
 }
 
 Runner = Callable[[list[str], Path], str]

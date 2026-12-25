@@ -26,6 +26,10 @@ on:
       - 'tools/test_wasm_provenance.py'
       - 'tools/verify_wasm_graphite.py'
       - 'tools/test_verify_wasm_graphite.py'
+      - 'tools/write_graphite_metadata.py'
+      - 'patches/dawn_graphite_webgpu_emscripten.patch'
+      - 'patches/graphite_wasm_storage_and_immediates.patch'
+      - 'tools/test_graphite_wasm_storage_and_immediates.py'
       - 'build-skia.py'
       - 'tools/skia_release_lock.py'
       - 'tools/test_skia_release_lock.py'
@@ -118,6 +122,7 @@ jobs:
       - run: python3 tools/test_release_downloads.py
       - run: python3 tools/test_m160_configuration.py
       - run: python3 tools/test_verify_wasm_graphite.py
+      - run: python3 tools/test_graphite_wasm_storage_and_immediates.py
       - run: sudo apt-get install -y -qq ninja-build
       # The link-and-run cases need a real Emscripten; they must run here,
       # never skip.  emsdk is pinned to the 4.0.9 commit.

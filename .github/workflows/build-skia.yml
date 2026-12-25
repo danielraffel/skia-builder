@@ -572,8 +572,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # TODO(lane-skia-builder-wasm-legal): wire the shared legal and
-          # emsdk manifests here after that lane lands on origin/main.
           package_dir="build/${{ matrix.platform }}-${{ matrix.variant }}"
           mkdir -p "$package_dir"
           cp patches/dawn_graphite_webgpu_emscripten.patch "$package_dir/"
@@ -586,6 +584,31 @@ jobs:
             --gn-args-file "$package_dir/gn_args.txt"
           rm -f "${{ steps.archive.outputs.name }}.zip"
           zip -r "${{ steps.archive.outputs.name }}.zip" build/include "$package_dir"
+
+      # The license texts come from a draft manifest of the zip so far, and go
+      # in before anything verifies, links or records the archive.
+      - name: Add license texts to the Graphite WebGPU archive
+        if: steps.check.outputs.should_build == 'true' && matrix.variant == 'graphite-webgpu' && !inputs.test_mode
+        shell: bash
+        env:
+          CONFIG: ${{ matrix.config || 'Release' }}
+          ARCH: ${{ matrix.arch }}
+          VARIANT: ${{ matrix.variant }}
+          ARCHIVE: ${{ steps.archive.outputs.name }}.zip
+        run: |
+          set -euo pipefail
+          source_root=build/src/skia
+          # Under provenance/ so a draft with gaps reaches the diagnostics upload.
+          draft=provenance/draft-legal-manifest.json
+          python3 tools/write_legal_manifest.py "$draft" \
+            --archive "$ARCHIVE" --source-root "$source_root" \
+            --out-dir "$ARCH=build/tmp/skia/wasm_${CONFIG}_${ARCH}_${VARIANT}" \
+            --platform wasm --variant "$VARIANT" --configuration "$CONFIG" \
+            --gn "$PWD/$source_root/bin/gn" \
+            --toolchain-root "$source_root/third_party/externals/emsdk/upstream" \
+            --expect-skia-revision "$SKIA_REVISION" --expect-dawn-revision "$DAWN_REVISION"
+          python3 tools/archive_licenses.py pack "$ARCHIVE" --manifest "$draft" --source-root "$source_root" \
+            --toolchain-root "$source_root/third_party/externals/emsdk/upstream"
 
       - name: Build Graphite WebGPU C++ smoke consumer
         if: steps.check.outputs.should_build == 'true' && matrix.variant == 'graphite-webgpu' && !inputs.test_mode
@@ -667,6 +690,13 @@ jobs:
           python3 tools/write_emsdk_toolchain_receipt.py provenance/emsdk-toolchain.json \
             --archive "$ARCHIVE" --source-root "$source_root" --out-dir "$dir" \
             --content-addressed-dir provenance-assets
+
+      - name: Check the license texts in the Graphite WebGPU archive
+        if: steps.check.outputs.should_build == 'true' && matrix.variant == 'graphite-webgpu' && !inputs.test_mode
+        shell: bash
+        run: |
+          python3 tools/archive_licenses.py check "${{ steps.archive.outputs.name }}.zip" \
+            --manifest provenance-assets/*.legal-manifest.sha256-*.json
 
       # Linux and Windows cells publish the same two records the Apple cells
       # do: a legal manifest and a toolchain receipt, written beside the
@@ -1445,6 +1475,23 @@ jobs:
           provenance=(--test-mode)
           if [ "$TEST_MODE" != "true" ]; then provenance=(--attestation skia-build-native-attestation); fi
           python3 src/tools/require_wasm_archives.py --milestone "$MILESTONE" --archives . "${provenance[@]}"
+
+      - name: Require license texts in the Graphite WebGPU archive
+        if: ${{ !inputs.test_mode }}
+        env:
+          MILESTONE: ${{ needs.resolve-skia.outputs.milestone }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(./skia-build-wasm-wasm32-graphite-webgpu-release/*.zip)
+          # Milestones before 161 have no such archive; from 161 on exactly one must be here.
+          if [ "${#archives[@]}" -eq 0 ] && [ "$MILESTONE" -lt 161 ]; then exit 0; fi
+          if [ "${#archives[@]}" -ne 1 ]; then
+            echo "::error::expected one Graphite WebGPU archive, found ${#archives[@]}"
+            exit 1
+          fi
+          python3 src/tools/archive_licenses.py check "${archives[0]}" \
+            --manifest ./skia-build-wasm-wasm32-graphite-webgpu-release/provenance-assets/*.legal-manifest.sha256-*.json
 
       # Re-running a release for an existing tag must not change published
       # bytes that consumers pinned.  Identical assets are skipped, new assets

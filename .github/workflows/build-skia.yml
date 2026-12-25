@@ -126,15 +126,27 @@ jobs:
           TEST_MODE: ${{ inputs.test_mode }}
           GH_TOKEN: ${{ github.token }}
           SKIP_RELEASE: ${{ inputs.skip_release }}
-          PLATFORMS: ${{ inputs.platforms || 'all' }}
+          PLATFORMS: ${{ inputs.platforms }}
         run: |
           set -euo pipefail
+          # The build jobs read an empty value as all, the publish jobs do not.
+          if [ -z "${PLATFORMS//[[:space:]]/}" ]; then
+            echo "::error::platforms is empty; name the platforms to build, or all"
+            exit 1
+          fi
           # Only main may write to a release. The publish jobs also carry this
           # condition; failing here says so before the build instead of
           # silently skipping the publish at the end of it.
           if [ "$SKIP_RELEASE" != "true" ] && [ "$GITHUB_REF" != "refs/heads/main" ] \
              && { [ "$PLATFORMS" = "all" ] || [ -n "$RELEASE_TAG" ]; }; then
             echo "::error::publishing a release is allowed only from main (this run is $GITHUB_REF); dispatch from main, or set skip_release"
+            exit 1
+          fi
+          # Main signs every archive it builds, for good, but the backfill jobs
+          # are skipped below release-preflight, so nothing would be published.
+          if [ "$SKIP_RELEASE" != "true" ] && [ "$TEST_MODE" != "true" ] \
+             && [ "$GITHUB_REF" = "refs/heads/main" ] && [ "$PLATFORMS" != "all" ]; then
+            echo "::error::this run would sign its archives and publish none of them: publishing single platforms does not work yet; set skip_release to build without publishing"
             exit 1
           fi
           lock_args=()

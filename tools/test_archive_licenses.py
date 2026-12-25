@@ -22,6 +22,13 @@ REPO = Path(__file__).resolve().parents[1]
 NAME = "skia-build-wasm-wasm32-graphite-webgpu-release.zip"
 LIBRARY = "build/wasm-graphite-webgpu/lib/Release/libskia.a"
 ZLIB = licenses.LICENSE_DIR + "source/third_party/externals/zlib/LICENSE"
+ZLIB_ID = "source:third_party/externals/zlib/LICENSE"
+FULL_ID = "source:third_party/externals/zlib/docs/FULL.TXT"
+README_ID = "source:third_party/externals/zlib/README.ijg"
+FULL = licenses.LICENSE_DIR + "source/third_party/externals/zlib/docs/FULL.TXT"
+DAWN = licenses.member_path(licenses.DAWN_LICENSE)
+ZLIB_TEXT = (b"See `docs/FULL.TXT` and [README.ijg](README.ijg).\n"
+             b"Call `inflate()`, [zlib](https://zlib.net/x.html) or [below](#terms).\n")
 
 
 class ArchiveLicenseTest(unittest.TestCase):
@@ -37,9 +44,17 @@ class ArchiveLicenseTest(unittest.TestCase):
         dawn.mkdir(parents=True)
         zlib.mkdir(parents=True)
         (self.src / "include").mkdir()
+        (zlib / "docs").mkdir()
         # Identical texts must still give one file per license.
         (self.src / "LICENSE").write_text("BSD\n")
-        (zlib / "LICENSE").write_bytes("BSD\n".encode())
+        (zlib / "docs/FULL.TXT").write_text("BSD\n")
+        (zlib / "README.ijg").write_text("see `not/followed.h`\n")
+        (zlib / "LICENSE").write_bytes(ZLIB_TEXT)
+        (dawn / "LICENSE").write_text("Dawn\n")
+        self.sdk = self.tmp / "sdk"
+        header = self.sdk / "emdawnwebgpu_pkg/webgpu.h"
+        header.parent.mkdir(parents=True)
+        header.write_text("header\n")
         (self.src / "include/core.h").write_text("int core(void);\n")
         (self.src / "core.c").write_text("core\n")
         (zlib / "inflate.c").write_text("inflate\n")
@@ -52,9 +67,9 @@ class ArchiveLicenseTest(unittest.TestCase):
         self.out = self.tmp / "out"
         self.out.mkdir()
         (self.out / "build.ninja").write_text(
-            "rule cc\n  command = cp $in $out && echo '$out: $in' > $out.d\n"
+            "rule cc\n  command = cp $in $out && echo '$out: $in $header' > $out.d\n"
             "  depfile = $out.d\n  deps = gcc\n"
-            "build obj/core.o: cc ../src/core.c\n"
+            f"build obj/core.o: cc ../src/core.c\n  header = {header}\n"
             "build obj/inflate.o: cc ../src/third_party/externals/zlib/inflate.c\n")
         subprocess.run(["ninja", "-C", str(self.out)], check=True, capture_output=True)
         # Written here because Apple's ar drops members that are not Mach-O.
@@ -74,7 +89,8 @@ class ArchiveLicenseTest(unittest.TestCase):
         self.roots = {"source": self.src, "builder": self.builder}
 
     def manifest(self):
-        graph = legal.BuildGraph(self.src, {"wasm32": self.out}, "ninja", builder_root=self.builder)
+        graph = legal.BuildGraph(self.src, {"wasm32": self.out}, "ninja", builder_root=self.builder,
+                                 toolchain_roots=[self.sdk])
         cell = {"platform": "wasm", "variant": "graphite-webgpu", "configuration": "Release",
                 "architectures": ["wasm32"]}
         return legal.build_manifest(self.archive, graph, cell, expected_revisions=self.commits)
@@ -109,13 +125,76 @@ class ArchiveLicenseTest(unittest.TestCase):
         self.assertEqual(licenses.check(self.archive, manifest), [])
         self.assertEqual(licenses.check(self.archive), [])
         rows = {row["id"]: row for row in self.index()["licenses"]}
-        self.assertEqual(sorted(rows), ["builder:LICENSE", "source:LICENSE",
-                                        "source:third_party/externals/zlib/LICENSE"])
-        self.assertEqual(rows["source:third_party/externals/zlib/LICENSE"]["covers"], [LIBRARY])
-        self.assertEqual(rows["source:third_party/externals/zlib/LICENSE"]["component"],
-                         "third_party/externals/zlib")
+        self.assertEqual(sorted(rows), ["builder:LICENSE", "source:LICENSE", licenses.DAWN_LICENSE,
+                                        ZLIB_ID, README_ID, FULL_ID])
+        self.assertEqual(rows[ZLIB_ID]["refers_to"], [README_ID, FULL_ID])
+        self.assertNotIn("refers_to", rows[FULL_ID])
+        for license_id in (ZLIB_ID, FULL_ID, licenses.DAWN_LICENSE):
+            self.assertEqual(rows[license_id]["covers"], [LIBRARY])
+        self.assertEqual(rows[FULL_ID]["component"], "third_party/externals/zlib")
+        self.assertIn(FULL_ID, manifest["licenses"])
+        self.assertIn(licenses.DAWN_LICENSE, manifest["static_archives"][LIBRARY]["licenses"])
         with zipfile.ZipFile(self.archive) as bundle:
-            self.assertEqual(bundle.read(ZLIB), b"BSD\n")
+            self.assertEqual(bundle.read(ZLIB), ZLIB_TEXT)
+
+    def test_manifest_of_an_archive_without_license_files_gains_nothing(self):
+        self.assertEqual(sorted(self.manifest()["licenses"]), ["builder:LICENSE", "source:LICENSE", ZLIB_ID])
+
+    def test_reference_missing_from_the_checkout_fails(self):
+        draft = self.manifest()
+        (self.src / "third_party/externals/zlib/docs/FULL.TXT").unlink()
+        message = f"license {ZLIB_ID} refers to {FULL_ID}, which is not a file in its checkout"
+        with self.assertRaisesRegex(ValueError, message):
+            licenses.pack(self.archive, draft, self.roots)
+
+    def test_reference_leaving_the_component_fails(self):
+        for text in ("`../../../../LICENSE`", "[x](/etc/hosts)"):
+            with self.assertRaisesRegex(ValueError, "outside its component"):
+                licenses.references(ZLIB_ID, text)
+        readme = self.src / "third_party/externals/zlib/README.ijg"
+        readme.unlink()
+        readme.symlink_to(self.src / "LICENSE")
+        with self.assertRaisesRegex(ValueError, f"refers to {README_ID}, which is not a file"):
+            licenses.pack(self.archive, self.manifest(), self.roots)
+
+    def test_missing_referred_file_fails(self):
+        manifest = self.packed()
+        self.rewrite(manifest, {FULL: None})
+        message = f"license {ZLIB_ID} refers to {FULL_ID}, which the archive does not contain"
+        self.assertProblem(manifest, message)
+        self.assertProblem(manifest, f"no license text for {FULL_ID}")
+        self.assertIn(message, licenses.check(self.archive))
+
+    def test_referred_file_dropped_with_its_index_row_fails(self):
+        manifest = self.packed()
+        index = self.index()
+        index["licenses"] = [row for row in index["licenses"] if row["id"] != FULL_ID]
+        next(row for row in index["licenses"] if row["id"] == ZLIB_ID)["refers_to"].remove(FULL_ID)
+        self.rewrite(manifest, {FULL: None, licenses.INDEX: json.dumps(index).encode()})
+        problems = licenses.check(self.archive)
+        self.assertIn(f"license {ZLIB_ID} refers to {FULL_ID}, which the archive does not contain", problems)
+        self.assertIn(f"the index misstates what license {ZLIB_ID} refers to", problems)
+
+    def test_dawn_license_absent_from_the_checkout_fails(self):
+        draft = self.manifest()
+        (self.src / "third_party/externals/dawn/LICENSE").unlink()
+        with self.assertRaisesRegex(ValueError, "emdawnwebgpu headers, but third_party/externals/dawn/"
+                                                "LICENSE is not in the checkout"):
+            licenses.pack(self.archive, draft, self.roots)
+
+    def test_dawn_license_absent_from_the_archive_fails(self):
+        manifest = self.packed()
+        self.rewrite(manifest, {DAWN: None})
+        self.assertProblem(manifest, "the archive was compiled from emdawnwebgpu headers but has no "
+                                     f"{licenses.DAWN_LICENSE}")
+
+    def test_final_manifest_records_an_unresolved_reference(self):
+        self.packed()
+        (self.src / "third_party/externals/zlib/README.ijg").unlink()
+        gaps = self.manifest()["gaps"]
+        self.assertIn({"kind": "license-reference-unresolved",
+                       "path": f"license {ZLIB_ID} refers to {README_ID}, which is not a file in its checkout"},
+                      gaps)
 
     def test_packing_is_deterministic(self):
         before = self.archive.read_bytes()
@@ -129,7 +208,8 @@ class ArchiveLicenseTest(unittest.TestCase):
         manifest = self.manifest()
         self.assertProblem(manifest, f"there are no license files under {licenses.LICENSE_DIR}")
         self.assertProblem(manifest, f"the license index {licenses.INDEX} is missing")
-        self.assertProblem(manifest, "no license text for source:third_party/externals/zlib/LICENSE")
+        self.assertProblem(manifest, "the manifest cannot be indexed: ValueError('the manifest has no "
+                                     f"entry for {README_ID}, which license {ZLIB_ID} refers to')")
 
     def test_missing_license_text_fails(self):
         manifest = self.packed()

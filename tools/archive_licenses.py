@@ -5,16 +5,20 @@
     archive_licenses.py check <zip> [--manifest <manifest>]
 
 ``pack`` takes an exhaustive manifest of the archive without license files,
-reads each license it names from the build's own checkouts and appends it
-with an index.  Adding files changes the archive, so the manifest a release
+reads each license it names from the build's own checkouts, the files those
+texts refer to and Dawn's license when its headers were compiled in, and
+appends them with an index.  Adding files changes the archive, so the manifest a release
 publishes is written afterwards.  ``check`` without ``--manifest`` proves only
 that the archive agrees with its own index.
 """
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
+import posixpath
+import re
 import sys
 import zipfile
 from collections import defaultdict
@@ -23,6 +27,15 @@ from pathlib import Path, PurePosixPath
 LICENSE_DIR = "build/wasm-graphite-webgpu/licenses/"
 INDEX = LICENSE_DIR + "index.json"
 INDEX_SCHEMA = "skia-builder.license-index.v1"
+# Compiled from the Emscripten port, outside every checkout the manifest attributes.
+DAWN_HEADERS = "emdawnwebgpu_pkg"
+DAWN_LICENSE = "source:third_party/externals/dawn/LICENSE"
+
+# A license refers to a file by a backticked relative path or a Markdown link
+# without a URL scheme.  Every such name must resolve.  Plain prose is not read.
+BACKTICK_RE = re.compile(r"`([\w./-]+)`")
+PATH_RE = re.compile(r".*/.*|.*\.[A-Za-z]\w*")
+LINK_RE = re.compile(r"\]\(\s*<?([^)\s>]+)")
 
 
 def member_path(license_id: str) -> str:
@@ -39,8 +52,22 @@ def license_id_for(name: str) -> str:
     return f"{label}:{rel}"
 
 
-def build_index(manifest: dict) -> dict:
-    """Which license file covers which packaged file, per the manifest."""
+def references(license_id: str, text: str) -> list[str]:
+    """Ids of the files a license text refers to, relative to its own directory."""
+    names = [name for name in BACKTICK_RE.findall(text) if PATH_RE.fullmatch(name)]
+    names += [link.partition("#")[0] for link in LINK_RE.findall(text)
+              if not link.startswith("#") and not re.match(r"[A-Za-z][\w+.-]*:", link)]
+    label, _, rel = license_id.partition(":")
+    found = set()
+    for name in names:
+        if name.startswith("/") or ".." in name.split("/"):
+            raise ValueError(f"license {license_id} refers to {name}, which is outside its component")
+        found.add(f"{label}:{posixpath.normpath(posixpath.join(posixpath.dirname(rel), name))}")
+    return sorted(found - {license_id})
+
+
+def covering(manifest: dict) -> dict[str, set[str]]:
+    """Which packaged files each license governs, per the manifest."""
     covers: dict[str, set[str]] = defaultdict(set)
     for row in manifest["zip_members"]:
         name = row["name"]
@@ -49,17 +76,69 @@ def build_index(manifest: dict) -> dict:
         static = row["kind"] == "static-archive"
         for license_id in (manifest["static_archives"][name] if static else row)["licenses"]:
             covers[license_id].add(name)
-    rows = []
+    return covers
+
+
+def needs_dawn(manifest: dict) -> bool:
+    return any(DAWN_HEADERS in PurePosixPath(path).parts for path in manifest.get("toolchain_inputs") or {})
+
+
+def read_license(license_id: str, roots: dict[str, Path], within: str) -> bytes | None:
+    """The file's bytes, or None when it is not a file inside ``within`` of its checkout."""
+    label, _, rel = license_id.partition(":")
+    if label not in roots:
+        raise ValueError(f"no checkout to read license {license_id} from")
+    path = roots[label] / rel
+    if not path.is_file() or not path.resolve().is_relative_to((roots[label] / within).resolve()):
+        return None
+    return path.read_bytes()
+
+
+def complete(manifest: dict, roots: dict[str, Path]) -> None:
+    """Add Dawn's license and the referred files, which no source file's ancestry names."""
+    def add(license_id: str, within: str, missing: str) -> None:
+        data = read_license(license_id, roots, within)
+        if data is None:
+            raise ValueError(missing)
+        manifest["licenses"].setdefault(license_id, {"sha256": hashlib.sha256(data).hexdigest(),
+                                                     "text": data.decode("utf-8", errors="replace")})
+
+    if needs_dawn(manifest):
+        rel = DAWN_LICENSE.partition(":")[2]
+        add(DAWN_LICENSE, posixpath.dirname(rel),
+            f"the archive was compiled from emdawnwebgpu headers, but {rel} is not in the checkout")
+        for row in manifest["static_archives"].values():
+            row["licenses"] = sorted({*row["licenses"], DAWN_LICENSE})
+    for license_id in sorted(covering(manifest)):
+        within = posixpath.dirname(license_id.partition(":")[2])
+        for ref in references(license_id, manifest["licenses"][license_id]["text"]):
+            add(ref, within, f"license {license_id} refers to {ref}, which is not a file in its checkout")
+
+
+def build_index(manifest: dict) -> dict:
+    """Which license file covers which packaged file, and which files each refers to."""
+    covers = covering(manifest)
+    rows: dict[str, dict] = {}
+
+    def row_for(license_id: str, component: str) -> dict:
+        return rows.setdefault(license_id, {
+            "id": license_id, "component": component, "file": member_path(license_id)[len(LICENSE_DIR):],
+            "sha256": manifest["licenses"][license_id]["sha256"], "covers": set()})
+
     for license_id in sorted(covers):
         label, _, rel = license_id.partition(":")
         component = PurePosixPath(rel).parent.as_posix()
         if component == ".":
             component = {"source": "skia", "builder": "skia-builder"}.get(label, label)
-        rows.append({"id": license_id, "component": component,
-                     "file": member_path(license_id)[len(LICENSE_DIR):],
-                     "sha256": manifest["licenses"][license_id]["sha256"],
-                     "covers": sorted(covers[license_id])})
-    return {"schema": INDEX_SCHEMA, "licenses": rows}
+        row = row_for(license_id, component)
+        row["covers"] |= covers[license_id]
+        row["refers_to"] = references(license_id, manifest["licenses"][license_id]["text"])
+        for ref in row["refers_to"]:
+            if ref not in manifest["licenses"]:
+                raise ValueError(f"the manifest has no entry for {ref}, which license {license_id} refers to")
+            row_for(ref, component)["covers"] |= covers[license_id]
+    return {"schema": INDEX_SCHEMA, "licenses": [{**row, "covers": sorted(row["covers"])}
+                                                 for _, row in sorted(rows.items())]}
 
 
 def file_sha256(path: Path) -> str:
@@ -69,14 +148,13 @@ def file_sha256(path: Path) -> str:
 def pack(archive: Path, manifest: dict, roots: dict[str, Path]) -> int:
     if manifest.get("exhaustive") is not True or manifest["archive"]["sha256"] != file_sha256(archive):
         raise ValueError("packing needs an exhaustive manifest of this exact archive")
+    manifest = copy.deepcopy(manifest)
+    complete(manifest, roots)
     index = build_index(manifest)
     entries = {}
     for row in index["licenses"]:
-        label, _, rel = row["id"].partition(":")
-        if label not in roots:
-            raise ValueError(f"no checkout to read license {row['id']} from")
-        data = (roots[label] / rel).read_bytes()
-        if hashlib.sha256(data).hexdigest() != row["sha256"]:
+        data = read_license(row["id"], roots, ".")
+        if data is None or hashlib.sha256(data).hexdigest() != row["sha256"]:
             raise ValueError(f"license {row['id']} in the checkout differs from the manifest")
         entries[member_path(row["id"])] = data
     entries[INDEX] = (json.dumps(index, sort_keys=True, indent=1) + "\n").encode()
@@ -121,6 +199,18 @@ def check(archive: Path, manifest: dict | None = None) -> list[str]:
             elif digests[name] != row.get("sha256"):
                 problems.append(f"{name} does not match the sha256 in the index")
         problems += [f"{name} is not in the license index" for name in sorted(set(files) - set(listed))]
+        # Read the packed texts again, so a file dropped along with its index row still shows.
+        for name, row in sorted(listed.items()):
+            if "refers_to" not in row or name not in files:
+                continue
+            try:
+                refs = references(row["id"], files[name].decode("utf-8", errors="replace"))
+                problems += [f"license {row['id']} refers to {ref}, which the archive does not contain"
+                             for ref in refs if member_path(ref) not in digests]
+                if refs != row["refers_to"]:
+                    problems.append(f"the index misstates what license {row['id']} refers to")
+            except (ValueError, KeyError) as error:
+                problems.append(str(error))
         content = {name for name in names if not name.startswith(LICENSE_DIR)}
         problems += [f"the index names no license for {name}" for name in sorted(content - covered)]
         problems += [f"the index covers {name}, which the archive does not contain"
@@ -131,6 +221,8 @@ def check(archive: Path, manifest: dict | None = None) -> list[str]:
     recorded = manifest.get("archive") or {}
     if recorded.get("sha256") != file_sha256(archive) or recorded.get("name") != archive.name:
         problems.append("the manifest does not belong to this archive")
+    if needs_dawn(manifest) and member_path(DAWN_LICENSE) not in digests:
+        problems.append(f"the archive was compiled from emdawnwebgpu headers but has no {DAWN_LICENSE}")
     try:
         expected = build_index(manifest)
     except (KeyError, TypeError, ValueError) as error:

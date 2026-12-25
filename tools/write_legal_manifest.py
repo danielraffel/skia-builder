@@ -573,6 +573,14 @@ def build_manifest(archive: Path, graph: BuildGraph, cell: dict[str, object],
             zip_members.append(row)
 
     # Resolved last: a license id exists only once something it governs was read.
+    if license_rows:
+        try:
+            archive_licenses.complete(
+                {"zip_members": zip_members, "static_archives": static_archives,
+                 "licenses": graph.licenses, "toolchain_inputs": graph.toolchain_inputs},
+                {"source": graph.source_root, "builder": graph.builder_root})
+        except ValueError as error:
+            graph.gaps.append({"kind": "license-reference-unresolved", "path": str(error)})
     for row in license_rows:
         license_id = archive_licenses.license_id_for(str(row["name"]))
         known = graph.licenses.get(license_id, {}).get("sha256") == row["sha256"]

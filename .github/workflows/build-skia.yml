@@ -103,7 +103,7 @@ jobs:
 
   resolve-skia:
     needs: release-preflight
-    if: ${{ !cancelled() && (needs.release-preflight.result == 'skipped' || needs.release-preflight.outputs.proceed == 'true') }}
+    if: ${{ !cancelled() && (needs.release-preflight.result == 'skipped' || (needs.release-preflight.result == 'success' && needs.release-preflight.outputs.proceed == 'true')) }}
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.lock.outputs.tag }}
@@ -168,9 +168,13 @@ jobs:
           name: skia-release-lock
           path: skia-release-lock.json
 
+  # Only a full release from main runs release-preflight. GitHub skips every job
+  # below a skipped one unless its condition calls a status function, so the
+  # build and signing jobs call !cancelled() and name the results they need.
+  # An output alone is not enough: a job can write it and then fail.
   select-matrix:
     needs: resolve-skia
-    if: needs.resolve-skia.outputs.proceed == 'true'
+    if: ${{ !cancelled() && needs.resolve-skia.result == 'success' && needs.resolve-skia.outputs.proceed == 'true' }}
     runs-on: ubuntu-24.04
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
@@ -214,6 +218,7 @@ jobs:
 
   build-skia:
     needs: [resolve-skia, select-matrix]
+    if: ${{ !cancelled() && needs.resolve-skia.result == 'success' && needs.select-matrix.result == 'success' }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.select-matrix.outputs.matrix) }}
@@ -926,7 +931,12 @@ jobs:
   attest-apple:
     # Runs in test mode too (and finds nothing to attest), so the release job
     # that needs it is never skipped by it.
-    needs: build-skia
+    # A signature is a permanent public record, and nothing is published from
+    # another ref, so only a run on main signs. It signs with skip_release too,
+    # because rebind-provenance.yml and publish-apple-build.yml publish from it.
+    # Only a full release builds the XCFramework; it is signed here when it exists.
+    needs: [resolve-skia, build-skia, create-xcframework]
+    if: ${{ !cancelled() && needs.resolve-skia.result == 'success' && needs.build-skia.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.create-xcframework.result) && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -938,6 +948,12 @@ jobs:
         with:
           pattern: skia-build-*-release
           path: cells
+      - name: Download the XCFramework
+        if: needs.create-xcframework.result == 'success'
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: Skia.xcframework
+          path: xcframework
       - name: List the attested subjects
         id: subjects
         run: |
@@ -974,6 +990,11 @@ jobs:
               sed -E 's#  (provenance-assets/)?#  #' >> subjects.sha256
             echo "$name" >> cells.txt
           done
+          # The XCFramework is made from the Apple cells and has no records of its own.
+          if [ -f xcframework/Skia.xcframework.zip ]; then
+            (cd xcframework && sha256sum Skia.xcframework.zip) >> subjects.sha256
+            echo Skia.xcframework >> cells.txt
+          fi
           cat subjects.sha256
           if [ ! -s subjects.sha256 ]; then
             echo "no Apple cell produced provenance records" >> "$GITHUB_STEP_SUMMARY"
@@ -1013,7 +1034,7 @@ jobs:
   # dispatch builds no Linux), so this job waits for it without requiring it.
   attest-native:
     needs: [resolve-skia, build-skia, portable-linux-x64]
-    if: ${{ !cancelled() && needs.build-skia.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.portable-linux-x64.result) }}
+    if: ${{ !cancelled() && needs.resolve-skia.result == 'success' && needs.build-skia.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.portable-linux-x64.result) && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -1141,6 +1162,24 @@ jobs:
           name: skia-build-native-attestation
           path: attestation/*.sigstore.json
 
+  # A run that may publish must have signed. If a signing job were skipped, the
+  # publish jobs that need it would be skipped too, and the run would pass.
+  require-signing:
+    if: ${{ !cancelled() && !inputs.skip_release && github.ref == 'refs/heads/main' && needs.resolve-skia.result == 'success' && needs.resolve-skia.outputs.proceed == 'true' }}
+    needs: [resolve-skia, build-skia, attest-apple, attest-native]
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Require both signing jobs
+        env:
+          APPLE: ${{ needs.attest-apple.result }}
+          NATIVE: ${{ needs.attest-native.result }}
+        run: |
+          if [ "$APPLE" != success ] || [ "$NATIVE" != success ]; then
+            echo "::error::this run may publish, but signing did not succeed (attest-apple: $APPLE, attest-native: $NATIVE)"
+            exit 1
+          fi
+
   # Portable Linux x64 Skia+Dawn, built in an Ubuntu 22.04 container so the shipped
   # libskia.a / libdawn_combined.a carry a glibc 2.34 floor (loadable on Ubuntu 22.04+,
   # Debian 12+, RHEL/Rocky 9+, Fedora 35+). The default ubuntu-latest matrix cell leaked
@@ -1150,7 +1189,7 @@ jobs:
   # portable-linux-arm64 job is the tracked follow-up.)
   portable-linux-x64:
     needs: resolve-skia
-    if: ${{ needs.resolve-skia.outputs.proceed == 'true' && (inputs.platforms == 'all' || contains(inputs.platforms, 'linux')) }}
+    if: ${{ !cancelled() && needs.resolve-skia.result == 'success' && needs.resolve-skia.outputs.proceed == 'true' && (inputs.platforms == 'all' || contains(inputs.platforms, 'linux')) }}
     runs-on: ubuntu-24.04
     container:
       image: ubuntu@sha256:74b12b11ffa550fba1929ad4d8d16533c34f6612728469671afba1b03b66881c # ubuntu:22.04
@@ -1500,6 +1539,10 @@ jobs:
           fi
           python3 src/tools/archive_licenses.py check "${archives[0]}" \
             --manifest ./skia-build-wasm-wasm32-graphite-webgpu-release/provenance-assets/*.legal-manifest.sha256-*.json
+
+      - name: Require a signature for every archive
+        if: ${{ !inputs.test_mode }}
+        run: python3 src/tools/require_signed_archives.py --artifacts .
 
       # Re-running a release for an existing tag must not change published
       # bytes that consumers pinned.  Identical assets are skipped, new assets

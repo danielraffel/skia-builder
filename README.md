@@ -274,7 +274,7 @@ Linux, Windows and Wasm archives publish provenance records beside each ZIP. Eac
 - Linux: `<archive>.linux-toolchain.sha256-<digest>.json` (`tools/write_linux_toolchain_receipt.py`): the clang, `ar`, `ld`, glibc and libstdc++ release the build used, the base image, and the ELF machine and `.comment` string of every object;
 - Windows: `<archive>.msvc-toolchain.sha256-<digest>.json` (`tools/stage_windows_receipt.py`): the MSVC toolset and Windows SDK receipt that is also inside the archive, staged as its own asset after it is proven;
 - `<archive>.emsdk-toolchain.sha256-<digest>.json` records Skia's emsdk pin, the emcc and Clang versions, the Wasm compiler flags and the archive's SIMD setting.
-- `<archive>.provenance-attestation.sha256-<digest>.sigstore.json`: the Sigstore bundle of one `actions/attest-build-provenance` attestation over the archive, the manifest and the receipt, signed by the `attest-native` job (the Apple cells are signed by `attest-apple`). `gh attestation verify <archive> --repo danielraffel/skia-builder` verifies it.
+- `<archive>.provenance-attestation.sha256-<digest>.sigstore.json`: the Sigstore bundle of one `actions/attest-build-provenance` attestation over the archive, the manifest and the receipt, signed by the `attest-native` job (the Apple cells and `Skia.xcframework.zip` are signed by `attest-apple`). `gh attestation verify <archive> --repo danielraffel/skia-builder` verifies it.
 
 Each build job validates its records against its own archive before attestation. The Wasm release check requires both records for each archive and verifies that the bundle covers all three files. The Linux and Windows x64/arm64 backfills (`platforms=linux`, `win-arm64`, `win-x64`) publish the records and the bundle with the archives.
 
@@ -284,7 +284,9 @@ When a matrix job or draft upload fails, rerun failed jobs on the original
 workflow run to reuse successful platform artifacts. If fixing a failed build
 requires a new builder commit, dispatch the same milestone from the updated main
 with a `release_reason`. To investigate one platform in isolation, use its
-selector with `skip_release=true`.
+selector with `skip_release=true`. Only runs on main sign their archives, because
+each signature is a permanent public record. A run that may publish fails unless
+every archive is signed.
 
 ### Graphite WebGPU settings in the browser
 

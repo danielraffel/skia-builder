@@ -62,9 +62,10 @@ SUSPECT_RE = re.compile(r"©|copyright.*\b(?:19|20)\d\d\b|\b(?:19|20)\d\d\b.*cop
 OWN_GRANT_RE = re.compile(rb"patent[\s*/#]+licen[sc]e", re.IGNORECASE)
 SPDX_RE = re.compile(rb"SPDX-License-Identifier:[ \t]*([\w.() +-]*[\w)+])")
 # The only license names a file may state, and how each is met.
+LLVM_EXCEPTION = "Apache-2.0 WITH LLVM-exception"
 KNOWN_SPDX = {
     "Apache-2.0": "packed",
-    "Apache-2.0 WITH LLVM-exception": "the exception frees object code from the notice terms",
+    LLVM_EXCEPTION: "the exception frees object code, but not a header shipped as a file",
 }
 # Holders of toolchain headers that state no license name -> the packed text for them.
 TOOLCHAIN_HOLDERS = {"The Dawn & Tint Authors": DAWN_LICENSE, "The Emscripten Authors": EMSCRIPTEN_LICENSE}
@@ -173,10 +174,10 @@ def file_notices(data: bytes) -> dict[str, str]:
     return found
 
 
-def governing(file_id: str, data: bytes, manifest: dict, needs: dict[str, str]) -> str:
+def governing(file_id: str, data: bytes, manifest: dict, needs: dict[str, set[str]]) -> str:
     """What a file's notice is listed under: packed texts, or the license name the file states."""
     if file_id in needs:
-        return member_path(needs[file_id])[len(LICENSE_DIR):]
+        return ", ".join(member_path(name)[len(LICENSE_DIR):] for name in sorted(needs[file_id]))
     if file_id in manifest["files"]:
         return ", ".join(member_path(name)[len(LICENSE_DIR):] for name in manifest["files"][file_id]["licenses"])
     stated = SPDX_RE.search(data)
@@ -189,15 +190,19 @@ def governing(file_id: str, data: bytes, manifest: dict, needs: dict[str, str]) 
     return member_path(named.pop())[len(LICENSE_DIR):]
 
 
-def notices(inputs: dict[str, bytes], manifest: dict, needs: dict[str, str], roots: dict[str, Path]) -> bytes:
+def notices(inputs: dict[str, bytes], manifest: dict, needs: dict[str, set[str]], roots: dict[str, Path]) -> bytes:
     """Every distinct notice with its license and one file that has it."""
     found: dict[tuple[str, str], tuple[str, str]] = {}
+    shipped = {row.get("origin") for row in manifest["zip_members"]}
     for file_id, data in sorted(inputs.items()):
         example = file_id
         if file_id not in manifest["files"]:
             example = f"toolchain:{Path(file_id).relative_to(roots['toolchain'].resolve()).as_posix()}"
-        for name in {stated.decode() for stated in SPDX_RE.findall(data)} - set(KNOWN_SPDX):
-            raise ValueError(f"{file_id} states the license {name}, which this tool does not know")
+        for name in sorted({stated.decode() for stated in SPDX_RE.findall(data)}):
+            if name not in KNOWN_SPDX:
+                raise ValueError(f"{file_id} states the license {name}, which this tool does not know")
+            if name == LLVM_EXCEPTION and file_id in shipped:
+                raise ValueError(f"{file_id} is shipped under {name}, which is not packed")
         try:
             own = file_notices(data)
         except ValueError as error:
@@ -238,33 +243,35 @@ def input_files(manifest: dict, roots: dict[str, Path]) -> dict[str, bytes]:
     return found
 
 
-def header_texts(inputs: dict[str, bytes]) -> tuple[dict[str, bytes], dict[str, str]]:
-    """The texts in ``COMMENT_LICENSES``, and which header license each marked file needs."""
-    needs = {file_id: APACHE_LICENSE for file_id, data in inputs.items() if APACHE_SPDX_RE.search(data)}
+def header_texts(inputs: dict[str, bytes]) -> tuple[dict[str, bytes], dict[str, set[str]]]:
+    """The texts in ``COMMENT_LICENSES``, and which header licenses each marked file needs."""
+    needs = {file_id: {APACHE_LICENSE} for file_id, data in inputs.items() if APACHE_SPDX_RE.search(data)}
     texts = {}
+    # Khronos headers state either Apache 2.0 or MIT; the other marks always bring their own terms.
+    apache = set(needs)
     for license_id, (marker, terms, name) in COMMENT_LICENSES.items():
         full, naming = set(), set()
         for file_id, data in inputs.items():
-            if file_id in needs or not re.search(marker, data):
+            if not re.search(marker, data) or (file_id in apache and license_id == "headers:khronos/NOTICE"):
                 continue
             comments = [text for text in COMMENT_RE.findall(data) if re.search(marker, text)]
             if not comments or any(terms not in text and not (name and name in text) for text in comments):
                 raise ValueError(f"{file_id} does not state the terms that {license_id} needs")
             full.update(text for text in comments if terms in text)
             naming.update(text for text in comments if terms not in text)
-            needs[file_id] = license_id
+            needs.setdefault(file_id, set()).add(license_id)
         if len(full) != 1:
             raise ValueError(f"expected one text for {license_id} in the compiled files, found {len(full)}")
         texts[license_id] = b"\n".join(text.rstrip(b"\n") + b"\n" for text in [*full, *sorted(naming)])
-    if APACHE_LICENSE not in needs.values():
+    if not apache:
         raise ValueError(f"no compiled or shipped file needs {APACHE_LICENSE}")
     return texts, needs
 
 
-def renamed_ports(needs: dict[str, str]) -> list[str]:
+def renamed_ports(needs: dict[str, set[str]]) -> list[str]:
     """Where the marked WebGPU headers were found, if not in the folder known by name."""
-    return sorted(file_id for file_id, license_id in needs.items()
-                  if license_id == "headers:webgpu/NOTICE" and WEBGPU_PORT not in PurePosixPath(file_id).parts)
+    return sorted(file_id for file_id, license_ids in needs.items()
+                  if "headers:webgpu/NOTICE" in license_ids and WEBGPU_PORT not in PurePosixPath(file_id).parts)
 
 
 def read_license(license_id: str, roots: dict[str, Path], within: str) -> bytes | None:
@@ -302,14 +309,15 @@ def complete(manifest: dict, roots: dict[str, Path]) -> dict[str, bytes]:
             f"license {license_id} of the compiled headers is not in its checkout")
     # A shipped file counts as compiled too when the library already has all its other licenses.
     for library in manifest["static_archives"].values():
-        compiled = {needs[file_id] for file_id in needs if file_id not in manifest["files"]
+        compiled = {license_id for file_id in needs for license_id in needs[file_id]
+                    if file_id not in manifest["files"]
                     or set(manifest["files"][file_id]["licenses"]) <= set(library["licenses"])}
         library["licenses"] = sorted({*library["licenses"], DAWN_LICENSE, EMSCRIPTEN_LICENSE,
                                       NOTICES, *compiled})
     rows = [(row, row.get("origin")) for row in manifest["zip_members"]]
     for row, file_id in rows + [(row, file_id) for file_id, row in manifest["files"].items()]:
         if file_id in needs:
-            row["licenses"] = sorted({*row["licenses"], needs[file_id]})
+            row["licenses"] = sorted({*row["licenses"], *needs[file_id]})
         if file_id in inputs and copyright_lines(inputs[file_id]):
             row["licenses"] = sorted({*row["licenses"], NOTICES})
     for license_id in sorted(covering(manifest)):

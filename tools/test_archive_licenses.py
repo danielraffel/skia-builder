@@ -197,6 +197,36 @@ class ArchiveLicenseTest(unittest.TestCase):
                     licenses.pack(self.archive, draft, self.roots)
                 table.write_bytes(UNICODE_TEXT + b"\nint b;\n")
 
+    def change_vulkan(self, data):
+        """Ship and record another Vulkan header."""
+        self.vulkan.write_bytes(data)
+        with zipfile.ZipFile(self.archive) as bundle:
+            members = {info.filename: bundle.read(info) for info in bundle.infolist()}
+        members[VULKAN] = data
+        with zipfile.ZipFile(self.archive, "w") as bundle:
+            for name, content in members.items():
+                bundle.writestr(name, content)
+
+    def test_an_apache_header_with_other_terms_needs_both(self):
+        self.change_vulkan(VULKAN_TEXT + UNICODE_TEXT)
+        manifest = self.packed()
+        self.assertEqual(licenses.check(self.archive, manifest, self.roots), [])
+        covers = {row["id"]: row["covers"] for row in self.index()["licenses"]}
+        self.assertIn(VULKAN, covers[licenses.APACHE_LICENSE])
+        self.assertIn(VULKAN, covers["headers:unicode/NOTICE"])
+
+    def test_an_apache_header_with_other_unicode_terms_fails(self):
+        self.change_vulkan(VULKAN_TEXT + b"// Copyright 2026 Unicode, Inc.\n// All rights reserved.\n")
+        with self.assertRaisesRegex(ValueError, "does not state the terms that headers:unicode/NOTICE"):
+            licenses.pack(self.archive, self.manifest(), self.roots)
+
+    def test_a_shipped_header_under_the_llvm_exception_fails(self):
+        self.change_vulkan(b"// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n")
+        # Another file keeps the Apache text in use.
+        (self.sdk / "b_table.h").write_bytes(b"// SPDX-License-Identifier: Apache-2.0\n")
+        with self.assertRaisesRegex(ValueError, "is shipped under Apache-2.0 WITH LLVM-exception"):
+            licenses.pack(self.archive, self.manifest(), self.roots)
+
     def test_a_wrapped_patent_grant_is_copied_whole(self):
         comment = "/*\n * Copyright 2013 Acme\n * grants a Patent\n * License.\n */"
         self.assertEqual(licenses.file_notices(comment.encode())["Copyright 2013 Acme\n * grants a Patent\n * License.\n */"],

@@ -170,6 +170,16 @@ class SigningGate(unittest.TestCase):
             self.assertEqual({results[signer] for signer in SIGNERS}, {signed})
             self.assertEqual({results[name] for name in publishers(self.jobs)}, {"skipped"})
 
+    def test_native_signing_accepts_a_skipped_portable_build_but_not_a_failed_one(self):
+        # attest-native reads this result through contains(fromJSON(...), ...).
+        for platforms, failing, portable, signed in (
+                ("linux", "", "success", "success"),
+                ("win-x64", "", "skipped", "success"),
+                ("linux", "portable-linux-x64", "failure", "skipped")):
+            with self.subTest(platforms=platforms, failing=failing):
+                results = run_results(self.jobs, {**TRIAL, "platforms": platforms}, MAIN, failing)
+                self.assertEqual((results["portable-linux-x64"], results["attest-native"]), (portable, signed))
+
     def test_a_full_release_runs_every_job_but_the_backfills(self):
         results = run_results(self.jobs, {**TRIAL, "platforms": "all", "skip_release": False}, MAIN)
         self.assertEqual({name for name, result in results.items() if result == "skipped"},

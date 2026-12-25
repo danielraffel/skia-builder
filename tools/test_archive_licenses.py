@@ -182,6 +182,11 @@ class ArchiveLicenseTest(unittest.TestCase):
         for text, message in (
                 (b"// Copyright (c) 2020 Acme Corp.\n// Redistribution must reproduce this notice.\n",
                  "b_table.h has a copyright notice but no license this tool knows"),
+                ("// Copyright © 2019 Acme Corp.\n".encode("latin-1"), "b_table.h has a copyright notice"),
+                (b"// Copyright: 2019 Acme Corp.\n", "b_table.h has a copyright notice"),
+                (b"// Copyright Acme Corp. 2019\n", "b_table.h has a copyright notice"),
+                (b"// Copyright Contributors to the Acme project\n", "b_table.h has a copyright notice"),
+                (b"// Copyright - 2019 acme\n", "b_table.h: not a known form of copyright notice"),
                 (b"// SPDX-License-Identifier: GPL-3.0-only\n", "b_table.h states the license GPL-3.0-only"),
                 (b"/* SPDX-License-Identifier: Apache-2.0 OR MIT */\n", "states the license Apache-2.0 OR MIT")):
             with self.subTest(text=text):
@@ -191,6 +196,15 @@ class ArchiveLicenseTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     licenses.pack(self.archive, draft, self.roots)
                 table.write_bytes(UNICODE_TEXT + b"\nint b;\n")
+
+    def test_a_wrapped_patent_grant_is_copied_whole(self):
+        comment = "/*\n * Copyright 2013 Acme\n * grants a Patent\n * License.\n */"
+        self.assertEqual(licenses.file_notices(comment.encode())["Copyright 2013 Acme\n * grants a Patent\n * License.\n */"],
+                         comment)
+
+    def test_libwebp_brings_its_patent_grant(self):
+        webp = "source:third_party/externals/libwebp/"
+        self.assertEqual(licenses.references(webp + "COPYING", "BSD"), [webp + "PATENTS"])
 
     def test_known_headers_without_their_own_text_pass(self):
         table = self.sdk / "b_table.h"

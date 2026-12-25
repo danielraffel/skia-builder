@@ -54,10 +54,12 @@ HEADER_LICENSES = (DAWN_LICENSE, EMSCRIPTEN_LICENSE, APACHE_LICENSE, *COMMENT_LI
 WEBGPU_PORT = "emdawnwebgpu_pkg"
 NOTICES = "files:NOTICES"
 REQUIRED = (*HEADER_LICENSES, NOTICES)
-COPYRIGHT_RE = re.compile(r"copyright\s*(?:\(c\)|©|\(?(?:19|20)\d\d|the\s.*\bauthors)|(?:\(c\)|©)\s*(?:19|20)\d\d",
-                          re.IGNORECASE)
+COPYRIGHT_RE = re.compile(r"copyright[:,]?\s*(?:\(c\)|©|\(?(?:19|20)\d\d|the\s.*\bauthors)|(?:\(c\)|©)\s*(?:19|20)\d\d"
+                          r"|(?-i:\b[Cc]opyright[:,]?\s+(?:by\s+)?(?!Notice|Owner|Holder)[A-Z]\w)", re.IGNORECASE)
+# A line that looks like a notice in a form COPYRIGHT_RE does not know stops the pack.
+SUSPECT_RE = re.compile(r"©|copyright.*\b(?:19|20)\d\d\b|\b(?:19|20)\d\d\b.*copyright", re.IGNORECASE)
 # A comment that adds a grant of its own is copied whole, not only its copyright line.
-OWN_GRANT = b"patent license"
+OWN_GRANT_RE = re.compile(rb"patent[\s*/#]+licen[sc]e", re.IGNORECASE)
 SPDX_RE = re.compile(rb"SPDX-License-Identifier:[ \t]*([\w.() +-]*[\w)+])")
 # The only license names a file may state, and how each is met.
 KNOWN_SPDX = {
@@ -76,6 +78,8 @@ NOT_NOTICES = {
 BACKTICK_RE = re.compile(r"`([\w./-]+)`")
 PATH_RE = re.compile(r".*/.*|.*\.[A-Za-z]\w*")
 LINK_RE = re.compile(r"\]\(\s*<?([^)\s>]+)")
+# These texts are named only in the source files.
+REFERRED = {"source:third_party/externals/libwebp/COPYING": ("PATENTS",)}
 
 
 def member_path(license_id: str) -> str:
@@ -95,6 +99,7 @@ def license_id_for(name: str) -> str:
 def references(license_id: str, text: str) -> list[str]:
     """Ids of the files a license text refers to, relative to its own directory."""
     names = [name for name in BACKTICK_RE.findall(text) if PATH_RE.fullmatch(name)]
+    names += REFERRED.get(license_id, ())
     names += [link.partition("#")[0] for link in LINK_RE.findall(text)
               if not link.startswith("#") and not re.match(r"[A-Za-z][\w+.-]*:", link)]
     label, _, rel = license_id.partition(":")
@@ -124,15 +129,27 @@ def plain(line: str) -> str:
     return re.sub(r'^[\s/*#"]+|(?:\\n)?"(?:;|[^"]*\\)?$|[\s*/]+$', "", line).strip()
 
 
+def decoded(data: bytes) -> str:
+    """Old sources are Latin-1, where a replaced character would hide a copyright sign."""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("latin-1")
+
+
 def copyright_lines(data: bytes) -> list[str]:
     """Each copyright notice in a file as one line, with the names that follow on the next lines."""
     def indent(line: str) -> int:
         return len(line) - len(line.lstrip(" \t/*#"))
 
-    lines = data.decode("utf-8", errors="replace").splitlines()
+    lines = decoded(data).splitlines()
     found = []
     for number, line in enumerate(lines):
-        if not COPYRIGHT_RE.search(line) or any(words in line for words in NOT_NOTICES):
+        if any(words in line for words in NOT_NOTICES):
+            continue
+        if not COPYRIGHT_RE.search(line):
+            if SUSPECT_RE.search(line):
+                raise ValueError(f"not a known form of copyright notice: {line.strip()[:200]!r}")
             continue
         text = plain(line)
         for after in lines[number + 1:]:
@@ -149,8 +166,8 @@ def file_notices(data: bytes) -> dict[str, str]:
     """A file's notices: its copyright lines, and whole comments that hold a grant of their own."""
     found = {line: line for line in copyright_lines(data)}
     for comment in COMMENT_RE.findall(data):
-        if OWN_GRANT in comment and copyright_lines(comment):
-            text = comment.decode("utf-8", errors="replace")
+        if OWN_GRANT_RE.search(comment) and copyright_lines(comment):
+            text = decoded(comment)
             # Such comments differ only in the title above the copyright line.
             found[text[COPYRIGHT_RE.search(text).start():]] = text
     return found
@@ -181,7 +198,10 @@ def notices(inputs: dict[str, bytes], manifest: dict, needs: dict[str, str], roo
             example = f"toolchain:{Path(file_id).relative_to(roots['toolchain'].resolve()).as_posix()}"
         for name in {stated.decode() for stated in SPDX_RE.findall(data)} - set(KNOWN_SPDX):
             raise ValueError(f"{file_id} states the license {name}, which this tool does not know")
-        own = file_notices(data)
+        try:
+            own = file_notices(data)
+        except ValueError as error:
+            raise ValueError(f"{file_id}: {error}") from None
         license_name = governing(file_id, data, manifest, needs) if own else ""
         for same, text in own.items():
             found.setdefault((license_name, same), (text, example))

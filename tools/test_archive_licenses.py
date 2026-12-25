@@ -25,6 +25,11 @@ ZLIB = licenses.LICENSE_DIR + "source/third_party/externals/zlib/LICENSE"
 ZLIB_ID = "source:third_party/externals/zlib/LICENSE"
 FULL_ID = "source:third_party/externals/zlib/docs/FULL.TXT"
 README_ID = "source:third_party/externals/zlib/README.ijg"
+EMSCRIPTEN = licenses.member_path(licenses.EMSCRIPTEN_LICENSE)
+NOTICE = licenses.member_path(licenses.WEBGPU_NOTICE)
+NOTICE_TEXT = b'// Copyright (c) 2019, "WebGPU native" developers\n//\n// Redistributions keep this.\n'
+PATCH = "build/wasm-graphite-webgpu/dawn_graphite_webgpu_emscripten.patch"
+PATCH_TEXT = "--- a/third_party/externals/zlib/inflate.c\n+++ b/x\n--- /dev/null\n+++ b/new.py\n"
 FULL = licenses.LICENSE_DIR + "source/third_party/externals/zlib/docs/FULL.TXT"
 DAWN = licenses.member_path(licenses.DAWN_LICENSE)
 ZLIB_TEXT = (b"See `docs/FULL.TXT` and [README.ijg](README.ijg).\n"
@@ -52,9 +57,10 @@ class ArchiveLicenseTest(unittest.TestCase):
         (zlib / "LICENSE").write_bytes(ZLIB_TEXT)
         (dawn / "LICENSE").write_text("Dawn\n")
         self.sdk = self.tmp / "sdk"
-        header = self.sdk / "emdawnwebgpu_pkg/webgpu.h"
+        header = self.header = self.sdk / "emscripten/cache/ports/emdawnwebgpu_pkg/webgpu/webgpu.h"
         header.parent.mkdir(parents=True)
-        header.write_text("header\n")
+        header.write_bytes(NOTICE_TEXT + b"\n// The API.\n")
+        (self.sdk / "emscripten/LICENSE").write_text("Emscripten\n")
         (self.src / "include/core.h").write_text("int core(void);\n")
         (self.src / "core.c").write_text("core\n")
         (zlib / "inflate.c").write_text("inflate\n")
@@ -86,7 +92,8 @@ class ArchiveLicenseTest(unittest.TestCase):
             bundle.write(self.src / "include/core.h", "build/include/core.h")
             bundle.writestr(LIBRARY, library)
             bundle.writestr("build/wasm-graphite-webgpu/gn_args.txt", "summary\n")
-        self.roots = {"source": self.src, "builder": self.builder}
+            bundle.writestr(PATCH, PATCH_TEXT)
+        self.roots = {"source": self.src, "builder": self.builder, "toolchain": self.sdk}
 
     def manifest(self):
         graph = legal.BuildGraph(self.src, {"wasm32": self.out}, "ninja", builder_root=self.builder,
@@ -126,16 +133,24 @@ class ArchiveLicenseTest(unittest.TestCase):
         self.assertEqual(licenses.check(self.archive), [])
         rows = {row["id"]: row for row in self.index()["licenses"]}
         self.assertEqual(sorted(rows), ["builder:LICENSE", "source:LICENSE", licenses.DAWN_LICENSE,
-                                        ZLIB_ID, README_ID, FULL_ID])
+                                        ZLIB_ID, README_ID, FULL_ID,
+                                        licenses.EMSCRIPTEN_LICENSE, licenses.WEBGPU_NOTICE])
         self.assertEqual(rows[ZLIB_ID]["refers_to"], [README_ID, FULL_ID])
         self.assertNotIn("refers_to", rows[FULL_ID])
-        for license_id in (ZLIB_ID, FULL_ID, licenses.DAWN_LICENSE):
+        for license_id in licenses.HEADER_LICENSES:
             self.assertEqual(rows[license_id]["covers"], [LIBRARY])
+        # The patch is under the builder's license and that of the code it changes.
+        for license_id in (ZLIB_ID, FULL_ID):
+            self.assertEqual(rows[license_id]["covers"], [PATCH, LIBRARY])
+        self.assertIn(PATCH, rows["builder:LICENSE"]["covers"])
+        self.assertNotIn(PATCH, rows["source:LICENSE"]["covers"])
         self.assertEqual(rows[FULL_ID]["component"], "third_party/externals/zlib")
         self.assertIn(FULL_ID, manifest["licenses"])
         self.assertIn(licenses.DAWN_LICENSE, manifest["static_archives"][LIBRARY]["licenses"])
         with zipfile.ZipFile(self.archive) as bundle:
             self.assertEqual(bundle.read(ZLIB), ZLIB_TEXT)
+            self.assertEqual(bundle.read(NOTICE), NOTICE_TEXT)
+            self.assertEqual(bundle.read(EMSCRIPTEN), b"Emscripten\n")
 
     def test_manifest_of_an_archive_without_license_files_gains_nothing(self):
         self.assertEqual(sorted(self.manifest()["licenses"]), ["builder:LICENSE", "source:LICENSE", ZLIB_ID])
@@ -178,15 +193,61 @@ class ArchiveLicenseTest(unittest.TestCase):
     def test_dawn_license_absent_from_the_checkout_fails(self):
         draft = self.manifest()
         (self.src / "third_party/externals/dawn/LICENSE").unlink()
-        with self.assertRaisesRegex(ValueError, "emdawnwebgpu headers, but third_party/externals/dawn/"
-                                                "LICENSE is not in the checkout"):
+        with self.assertRaisesRegex(ValueError, f"license {licenses.DAWN_LICENSE} of the compiled headers "
+                                                "is not in its checkout"):
             licenses.pack(self.archive, draft, self.roots)
 
-    def test_dawn_license_absent_from_the_archive_fails(self):
+    def test_emscripten_license_absent_from_the_emsdk_fails(self):
+        draft = self.manifest()
+        (self.sdk / "emscripten/LICENSE").unlink()
+        with self.assertRaisesRegex(ValueError, f"license {licenses.EMSCRIPTEN_LICENSE} of the compiled "
+                                                "headers is not in its checkout"):
+            licenses.pack(self.archive, draft, self.roots)
+
+    def test_header_license_absent_from_the_archive_fails(self):
         manifest = self.packed()
-        self.rewrite(manifest, {DAWN: None})
-        self.assertProblem(manifest, "the archive was compiled from emdawnwebgpu headers but has no "
-                                     f"{licenses.DAWN_LICENSE}")
+        self.rewrite(manifest, {DAWN: None, EMSCRIPTEN: None, NOTICE: None})
+        for license_id in licenses.HEADER_LICENSES:
+            message = f"the archive has no {license_id}, which its compiled headers need"
+            self.assertProblem(manifest, message)
+            self.assertIn(message, licenses.check(self.archive))
+
+    def test_renamed_webgpu_port_fails(self):
+        draft, manifest = self.manifest(), self.packed()
+        message = "expected one compiled webgpu/webgpu.h under emdawnwebgpu_pkg, found 0"
+        for record in (draft, manifest):
+            record["toolchain_inputs"] = {path.replace("emdawnwebgpu_pkg", "webgpu_pkg"): digest
+                                          for path, digest in record["toolchain_inputs"].items()}
+        self.assertProblem(manifest, f"the manifest cannot be indexed: ValueError('{message}')")
+        draft["archive"] = manifest["archive"]
+        with self.assertRaisesRegex(ValueError, message):
+            licenses.pack(self.archive, draft, self.roots)
+
+    def test_webgpu_header_other_than_the_compiled_one_fails(self):
+        draft = self.manifest()
+        other = self.tmp / "other/emscripten"
+        other.mkdir(parents=True)
+        (other / "LICENSE").write_text("Emscripten\n")
+        with self.assertRaisesRegex(ValueError, "was not compiled from"):
+            licenses.pack(self.archive, draft, {**self.roots, "toolchain": other.parent})
+        self.header.write_bytes(NOTICE_TEXT + b"int changed;\n")
+        with self.assertRaisesRegex(ValueError, "is not the file that was compiled"):
+            licenses.pack(self.archive, draft, self.roots)
+
+    def test_webgpu_header_without_its_whole_notice_fails(self):
+        for text in (b"int x;\n", b"// Copyright (c) 2019\n", NOTICE_TEXT + b"\n// Copyright (c) 2020\n"):
+            self.header.write_bytes(text)
+            with self.assertRaisesRegex(ValueError, "does not open with its whole license notice"):
+                licenses.pack(self.archive, self.manifest(), self.roots)
+
+    def test_patch_of_unlicensed_or_unnamed_files_is_a_gap(self):
+        manifest = self.manifest()
+        self.rewrite(manifest, {PATCH: b"no files\n"})
+        self.assertEqual(self.manifest()["gaps"], [{"kind": "patch-without-files", "path": PATCH}])
+        self.rewrite(manifest, {PATCH: b"--- a/core.c\n"})
+        (self.src / "LICENSE").unlink()
+        self.assertIn({"kind": "patched-file-without-license", "path": f"{PATCH}: core.c"},
+                      self.manifest()["gaps"])
 
     def test_final_manifest_records_an_unresolved_reference(self):
         self.packed()
@@ -302,6 +363,8 @@ class WorkflowTest(unittest.TestCase):
         zips = [index for index, step in enumerate(steps)
                 if "zip -r" in step.get("run", "") or "archive_licenses.py pack" in step.get("run", "")]
         self.assertEqual(max(zips), pack)
+        self.assertIn('--toolchain-root "$source_root/third_party/externals/emsdk/upstream"\n',
+                      steps[pack]["run"].partition("archive_licenses.py pack")[2])
         self.assertLess(pack, names.index("Verify Graphite WebGPU slice"))
         self.assertLess(names.index("Write and prove Wasm legal manifest and toolchain receipt"), check)
         self.assertLess(check, names.index("Upload artifact"))

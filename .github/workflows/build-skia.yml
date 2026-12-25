@@ -607,7 +607,8 @@ jobs:
             --gn "$PWD/$source_root/bin/gn" \
             --toolchain-root "$source_root/third_party/externals/emsdk/upstream" \
             --expect-skia-revision "$SKIA_REVISION" --expect-dawn-revision "$DAWN_REVISION"
-          python3 tools/archive_licenses.py pack "$ARCHIVE" --manifest "$draft" --source-root "$source_root"
+          python3 tools/archive_licenses.py pack "$ARCHIVE" --manifest "$draft" --source-root "$source_root" \
+            --toolchain-root "$source_root/third_party/externals/emsdk/upstream"
 
       - name: Build Graphite WebGPU C++ smoke consumer
         if: steps.check.outputs.should_build == 'true' && matrix.variant == 'graphite-webgpu' && !inputs.test_mode

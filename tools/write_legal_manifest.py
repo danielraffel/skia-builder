@@ -68,7 +68,7 @@ CONTENT_ADDRESSED_RE = re.compile(r"\.legal-manifest\.sha256-([0-9a-f]{64})\.jso
 OBJECT_SUFFIXES = (".o", ".obj")
 SKIP_DIRS = {".git", ".cipd", "__pycache__"}
 # Files this repository's build writes into the package; they are governed by
-# the builder's own license, not by any source file.
+# the builder's own license, and a patch also by those of the files it changes.
 BUILDER_METADATA = {
     "gn_args.txt",
     "msvc-toolchain.json",
@@ -312,6 +312,19 @@ class BuildGraph:
                     "text": path.read_bytes().decode("utf-8", errors="replace")})
                 return [license_id]
         return []
+
+    def patched_licenses(self, member: str, patch: bytes) -> set[str]:
+        """License ids of the source files a packaged patch changes."""
+        found: set[str] = set()
+        paths = re.findall(r"^--- a/(\S+)", patch.decode("utf-8", errors="replace"), re.MULTILINE)
+        for path in paths:
+            licenses = self.license_for((self.source_root / path).parent)
+            found.update(licenses)
+            if not licenses:
+                self.gaps.append({"kind": "patched-file-without-license", "path": f"{member}: {path}"})
+        if not paths:
+            self.gaps.append({"kind": "patch-without-files", "path": member})
+        return found
 
     def repository_for(self, path: Path) -> str:
         directory = path.parent
@@ -561,6 +574,8 @@ def build_manifest(archive: Path, graph: BuildGraph, cell: dict[str, object],
             elif PurePosixPath(info.filename).name in BUILDER_METADATA:
                 row["kind"] = "builder-metadata"
                 row["licenses"] = graph.builder_license()
+                if info.filename.endswith(".patch"):
+                    row["licenses"] = sorted({*row["licenses"], *graph.patched_licenses(info.filename, data)})
             else:
                 row["kind"] = "packaged-file"
                 file_id = graph.locate_packaged_file(info.filename, data)
@@ -578,7 +593,8 @@ def build_manifest(archive: Path, graph: BuildGraph, cell: dict[str, object],
             archive_licenses.complete(
                 {"zip_members": zip_members, "static_archives": static_archives,
                  "licenses": graph.licenses, "toolchain_inputs": graph.toolchain_inputs},
-                {"source": graph.source_root, "builder": graph.builder_root})
+                {"source": graph.source_root, "builder": graph.builder_root,
+                 **{"toolchain": root for root in graph.toolchain_roots[:1]}})
         except ValueError as error:
             graph.gaps.append({"kind": "license-reference-unresolved", "path": str(error)})
     for row in license_rows:

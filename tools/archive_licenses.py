@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Put the license texts a legal manifest names inside its archive, and check them.
 
-    archive_licenses.py pack <zip> --manifest <manifest> --source-root <skia>
+    archive_licenses.py pack <zip> --manifest <manifest> --source-root <skia> \\
+        --toolchain-root <emsdk>/upstream
     archive_licenses.py check <zip> [--manifest <manifest>]
 
 ``pack`` takes an exhaustive manifest of the archive without license files,
 reads each license it names from the build's own checkouts, the files those
-texts refer to and Dawn's license when its headers were compiled in, and
-appends them with an index.  Adding files changes the archive, so the manifest a release
-publishes is written afterwards.  ``check`` without ``--manifest`` proves only
-that the archive agrees with its own index.
+texts refer to and the licenses of the WebGPU and Emscripten headers that were
+compiled in, and appends them with an index.  Adding files changes the archive,
+so the manifest a release publishes is written afterwards.  ``check`` without
+``--manifest`` proves only that the archive agrees with its own index.
 """
 from __future__ import annotations
 
@@ -27,9 +28,13 @@ from pathlib import Path, PurePosixPath
 LICENSE_DIR = "build/wasm-graphite-webgpu/licenses/"
 INDEX = LICENSE_DIR + "index.json"
 INDEX_SCHEMA = "skia-builder.license-index.v1"
-# Compiled from the Emscripten port, outside every checkout the manifest attributes.
+# Headers compiled from the emsdk and its WebGPU port, which the manifest gives no license.
 DAWN_HEADERS = "emdawnwebgpu_pkg"
 DAWN_LICENSE = "source:third_party/externals/dawn/LICENSE"
+EMSCRIPTEN_LICENSE = "toolchain:emscripten/LICENSE"
+# The comment that opens the compiled webgpu.h; no license file in the port holds it.
+WEBGPU_NOTICE = "toolchain:webgpu-headers/NOTICE"
+HEADER_LICENSES = (DAWN_LICENSE, EMSCRIPTEN_LICENSE, WEBGPU_NOTICE)
 
 # A license refers to a file by a backticked relative path or a Markdown link
 # without a URL scheme.  Every such name must resolve.  Plain prose is not read.
@@ -79,15 +84,37 @@ def covering(manifest: dict) -> dict[str, set[str]]:
     return covers
 
 
-def needs_dawn(manifest: dict) -> bool:
-    return any(DAWN_HEADERS in PurePosixPath(path).parts for path in manifest.get("toolchain_inputs") or {})
+def webgpu_header(manifest: dict) -> str:
+    """The compiled webgpu.h.  This archive always has one, so a renamed port fails here."""
+    found = [path for path in manifest.get("toolchain_inputs") or {}
+             if DAWN_HEADERS in PurePosixPath(path).parts and path.endswith("/webgpu/webgpu.h")]
+    if len(found) != 1:
+        raise ValueError(f"expected one compiled webgpu/webgpu.h under {DAWN_HEADERS}, found {len(found)}")
+    return found[0]
 
 
-def read_license(license_id: str, roots: dict[str, Path], within: str) -> bytes | None:
-    """The file's bytes, or None when it is not a file inside ``within`` of its checkout."""
+def webgpu_notice(manifest: dict, emscripten: Path) -> bytes:
+    """The opening comment of the compiled webgpu.h, unchanged."""
+    header = webgpu_header(manifest)
+    if not Path(header).is_relative_to(emscripten.resolve()):
+        raise ValueError(f"{header} was not compiled from {emscripten}")
+    data = Path(header).read_bytes() if Path(header).is_file() else b""
+    if hashlib.sha256(data).hexdigest() != manifest["toolchain_inputs"][header]:
+        raise ValueError(f"{header} is not the file that was compiled")
+    notice = re.match(rb"(?://[^\n]*\n)*", data)[0]
+    if (b"Copyright" not in notice or b"Redistribution" not in notice
+            or b"copyright" in data[len(notice):].lower()):
+        raise ValueError(f"{header} does not open with its whole license notice")
+    return notice
+
+
+def read_license(license_id: str, manifest: dict, roots: dict[str, Path], within: str) -> bytes | None:
+    """The text's bytes, or None when it is not a file inside ``within`` of its checkout."""
     label, _, rel = license_id.partition(":")
     if label not in roots:
         raise ValueError(f"no checkout to read license {license_id} from")
+    if license_id == WEBGPU_NOTICE:
+        return webgpu_notice(manifest, roots[label] / "emscripten")
     path = roots[label] / rel
     if not path.is_file() or not path.resolve().is_relative_to((roots[label] / within).resolve()):
         return None
@@ -95,20 +122,19 @@ def read_license(license_id: str, roots: dict[str, Path], within: str) -> bytes 
 
 
 def complete(manifest: dict, roots: dict[str, Path]) -> None:
-    """Add Dawn's license and the referred files, which no source file's ancestry names."""
+    """Add the header licenses and the referred files, which no source file's ancestry names."""
     def add(license_id: str, within: str, missing: str) -> None:
-        data = read_license(license_id, roots, within)
+        data = read_license(license_id, manifest, roots, within)
         if data is None:
             raise ValueError(missing)
         manifest["licenses"].setdefault(license_id, {"sha256": hashlib.sha256(data).hexdigest(),
                                                      "text": data.decode("utf-8", errors="replace")})
 
-    if needs_dawn(manifest):
-        rel = DAWN_LICENSE.partition(":")[2]
-        add(DAWN_LICENSE, posixpath.dirname(rel),
-            f"the archive was compiled from emdawnwebgpu headers, but {rel} is not in the checkout")
-        for row in manifest["static_archives"].values():
-            row["licenses"] = sorted({*row["licenses"], DAWN_LICENSE})
+    for license_id in HEADER_LICENSES:
+        add(license_id, posixpath.dirname(license_id.partition(":")[2]),
+            f"license {license_id} of the compiled headers is not in its checkout")
+    for row in manifest["static_archives"].values():
+        row["licenses"] = sorted({*row["licenses"], *HEADER_LICENSES})
     for license_id in sorted(covering(manifest)):
         within = posixpath.dirname(license_id.partition(":")[2])
         for ref in references(license_id, manifest["licenses"][license_id]["text"]):
@@ -153,7 +179,7 @@ def pack(archive: Path, manifest: dict, roots: dict[str, Path]) -> int:
     index = build_index(manifest)
     entries = {}
     for row in index["licenses"]:
-        data = read_license(row["id"], roots, ".")
+        data = read_license(row["id"], manifest, roots, ".")
         if data is None or hashlib.sha256(data).hexdigest() != row["sha256"]:
             raise ValueError(f"license {row['id']} in the checkout differs from the manifest")
         entries[member_path(row["id"])] = data
@@ -180,6 +206,8 @@ def check(archive: Path, manifest: dict | None = None) -> list[str]:
     digests = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
     if not files:
         problems.append(f"there are no license files under {LICENSE_DIR}")
+    problems += [f"the archive has no {license_id}, which its compiled headers need"
+                 for license_id in HEADER_LICENSES if member_path(license_id) not in digests]
 
     index = None
     if index_data is None:
@@ -221,9 +249,8 @@ def check(archive: Path, manifest: dict | None = None) -> list[str]:
     recorded = manifest.get("archive") or {}
     if recorded.get("sha256") != file_sha256(archive) or recorded.get("name") != archive.name:
         problems.append("the manifest does not belong to this archive")
-    if needs_dawn(manifest) and member_path(DAWN_LICENSE) not in digests:
-        problems.append(f"the archive was compiled from emdawnwebgpu headers but has no {DAWN_LICENSE}")
     try:
+        webgpu_header(manifest)
         expected = build_index(manifest)
     except (KeyError, TypeError, ValueError) as error:
         return problems + [f"the manifest cannot be indexed: {error!r}"]
@@ -245,14 +272,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("archive", type=Path)
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--source-root", type=Path, help="Skia checkout (pack)")
+    parser.add_argument("--toolchain-root", type=Path, help="the active emsdk's upstream directory (pack)")
     parser.add_argument("--builder-root", type=Path, default=Path(__file__).resolve().parents[1])
     args = parser.parse_args(argv)
     try:
         manifest = json.loads(args.manifest.read_bytes()) if args.manifest else None
         if args.command == "pack":
-            if manifest is None or args.source_root is None:
-                parser.error("pack needs --manifest and --source-root")
-            count = pack(args.archive, manifest, {"source": args.source_root, "builder": args.builder_root})
+            if None in (manifest, args.source_root, args.toolchain_root):
+                parser.error("pack needs --manifest, --source-root and --toolchain-root")
+            count = pack(args.archive, manifest, {"source": args.source_root, "builder": args.builder_root,
+                                                  "toolchain": args.toolchain_root})
             print(f"archive-licenses: added {count} license files to {args.archive}")
             return 0
         problems = check(args.archive, manifest)

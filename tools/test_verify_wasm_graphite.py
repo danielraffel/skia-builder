@@ -103,5 +103,22 @@ class GraphiteVerifierTests(unittest.TestCase):
                 verify_wasm_graphite.symbols(archive)
 
 
+class GraphiteWasmPatchTests(unittest.TestCase):
+    def test_patch_leaves_capability_settings_to_skia(self):
+        root = Path(__file__).resolve().parent.parent
+        text = (root / "patches/dawn_graphite_webgpu_emscripten.patch").read_text(encoding="utf-8")
+        self.assertNotIn("__skiaGraphiteCaps", text)
+        self.assertNotIn("EM_ASM", text.upper())
+        # Only the Skia sources: the port file's comment names SetImmediates.
+        dawn = [section for section in text.split("\n--- a/")
+                if "\n+++ b/src/gpu/graphite/dawn/" in section]
+        self.assertTrue(dawn)
+        # Context lines count too: changing a guard around one of these changes its behaviour.
+        for name in ("fStorageBufferSupport", "fUsePushConstantsForIntrinsicConstants",
+                     "SetImmediates", "immediateSize"):
+            with self.subTest(name=name):
+                self.assertFalse(any(name in section for section in dawn))
+
+
 if __name__ == "__main__":
     unittest.main()

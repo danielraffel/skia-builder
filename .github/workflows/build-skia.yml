@@ -696,7 +696,8 @@ jobs:
         shell: bash
         run: |
           python3 tools/archive_licenses.py check "${{ steps.archive.outputs.name }}.zip" \
-            --manifest provenance-assets/*.legal-manifest.sha256-*.json
+            --manifest provenance-assets/*.legal-manifest.sha256-*.json --source-root build/src/skia \
+            --toolchain-root build/src/skia/third_party/externals/emsdk/upstream
 
       # Linux and Windows cells publish the same two records the Apple cells
       # do: a legal manifest and a toolchain receipt, written beside the

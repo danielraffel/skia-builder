@@ -3,14 +3,17 @@
 
     archive_licenses.py pack <zip> --manifest <manifest> --source-root <skia> \\
         --toolchain-root <emsdk>/upstream
-    archive_licenses.py check <zip> [--manifest <manifest>]
+    archive_licenses.py check <zip> [--manifest <manifest> \\
+        [--source-root <skia> --toolchain-root <emsdk>/upstream]]
 
 ``pack`` takes an exhaustive manifest of the archive without license files,
 reads each license it names from the build's own checkouts, the files those
 texts refer to and the licenses of headers that carry their own terms, and
-appends them with an index.  Adding files changes the archive, so the manifest
+appends them with an index and a NOTICES file of every copyright line in the
+compiled and shipped files.  Adding files changes the archive, so the manifest
 a release publishes is written afterwards.  ``check`` without ``--manifest``
-proves only that the archive agrees with its own index.
+proves only that the archive agrees with its own index.  With the two roots it
+also reads the files again and looks for each copyright line in the packed texts.
 """
 from __future__ import annotations
 
@@ -44,6 +47,17 @@ COMMENT_LICENSES = {
 }
 COMMENT_RE = re.compile(rb"/\*.*?\*/|(?:[ \t]*//[^\n]*\n)+", re.DOTALL)
 HEADER_LICENSES = (DAWN_LICENSE, EMSCRIPTEN_LICENSE, APACHE_LICENSE, *COMMENT_LICENSES)
+NOTICES = "files:NOTICES"
+REQUIRED = (*HEADER_LICENSES, NOTICES)
+COPYRIGHT_RE = re.compile(r"copyright\s*(?:\(c\)|©|\(?(?:19|20)\d\d|the\s.*\bauthors)|(?:\(c\)|©)\s*(?:19|20)\d\d",
+                          re.IGNORECASE)
+# A comment that adds a grant of its own is copied whole, not only its copyright line.
+OWN_GRANT = b"patent license"
+SPDX_RE = re.compile(rb"SPDX-License-Identifier:[ \t]*([\w.() +-]*[\w)+])")
+# Lines that match COPYRIGHT_RE but are not notices for the file: words of the line -> reason.
+NOT_NOTICES = {
+    "How to Optimize for the Pentium Processors": "libjpeg-turbo cites a book",
+}
 
 # A license refers to a file by a backticked relative path or a Markdown link
 # without a URL scheme.  Every such name must resolve.  Plain prose is not read.
@@ -91,6 +105,83 @@ def covering(manifest: dict) -> dict[str, set[str]]:
         for license_id in (manifest["static_archives"][name] if static else row)["licenses"]:
             covers[license_id].add(name)
     return covers
+
+
+def plain(line: str) -> str:
+    """A line without its comment marks, or the quotes and escapes of a C string."""
+    return re.sub(r'^[\s/*#"]+|(?:\\n)?"(?:;|[^"]*\\)?$|[\s*/]+$', "", line).strip()
+
+
+def copyright_lines(data: bytes) -> list[str]:
+    """Each copyright notice in a file as one line, with the names that follow on the next lines."""
+    def indent(line: str) -> int:
+        return len(line) - len(line.lstrip(" \t/*#"))
+
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    found = []
+    for number, line in enumerate(lines):
+        if not COPYRIGHT_RE.search(line) or any(words in line for words in NOT_NOTICES):
+            continue
+        text = plain(line)
+        for after in lines[number + 1:]:
+            # A name goes on after "by", "and", a comma or a year, or when the next line is set in.
+            goes_on = re.search(r"(?:\bby|\band|,|\d)$", text) or indent(after) > indent(line) + 1
+            if not goes_on or not plain(after):
+                break
+            text += " " + plain(after)
+        found.append(text)
+    return found
+
+
+def file_notices(data: bytes) -> dict[str, str]:
+    """A file's notices: its copyright lines, and whole comments that hold a grant of their own."""
+    found = {line: line for line in copyright_lines(data)}
+    for comment in COMMENT_RE.findall(data):
+        if OWN_GRANT in comment and copyright_lines(comment):
+            text = comment.decode("utf-8", errors="replace")
+            # Such comments differ only in the title above the copyright line.
+            found[text[COPYRIGHT_RE.search(text).start():]] = text
+    return found
+
+
+def governing(file_id: str, data: bytes, manifest: dict, needs: dict[str, str], roots: dict[str, Path]) -> str:
+    """What a file's notice is listed under: packed texts, or the license name the file states."""
+    if file_id in needs:
+        return member_path(needs[file_id])[len(LICENSE_DIR):]
+    if file_id in manifest["files"]:
+        return ", ".join(member_path(name)[len(LICENSE_DIR):] for name in manifest["files"][file_id]["licenses"])
+    stated = SPDX_RE.search(data)
+    if stated:
+        return f"{stated[1].decode()}, as the file states"
+    ports = roots["toolchain"].resolve() / "emscripten/cache/ports"
+    license_id = DAWN_LICENSE if Path(file_id).is_relative_to(ports) else EMSCRIPTEN_LICENSE
+    return member_path(license_id)[len(LICENSE_DIR):]
+
+
+def notices(inputs: dict[str, bytes], manifest: dict, needs: dict[str, str], roots: dict[str, Path]) -> bytes:
+    """Every distinct notice with its license and one file that has it."""
+    found: dict[tuple[str, str], tuple[str, str]] = {}
+    for file_id, data in sorted(inputs.items()):
+        example = file_id
+        if file_id not in manifest["files"]:
+            example = f"toolchain:{Path(file_id).relative_to(roots['toolchain'].resolve()).as_posix()}"
+        license_name = governing(file_id, data, manifest, needs, roots)
+        for same, text in file_notices(data).items():
+            found.setdefault((license_name, same), (text, example))
+    entries = [f"{text}\n    License: {license_name}\n    Example: {example}\n"
+               for (license_name, _), (text, example) in sorted(found.items())]
+    return "\n".join(["Copyright notices in the files this archive was compiled from or ships.\n", *entries]).encode()
+
+
+def missing_notices(inputs: dict[str, bytes], texts: list[bytes]) -> list[str]:
+    """Notices of the files that no packed text contains."""
+    def words(text: str) -> str:
+        return " " + " ".join(re.findall(r"\w+", text.lower())) + " "
+
+    packed = "".join(words(text.decode("utf-8", errors="replace")) for text in texts)
+    absent = {text: file_id for file_id, data in sorted(inputs.items(), reverse=True)
+              for text in file_notices(data) if words(text) not in packed}
+    return [f"no packed text contains {text[:200]!r} from {file_id}" for text, file_id in sorted(absent.items())]
 
 
 def input_files(manifest: dict, roots: dict[str, Path]) -> dict[str, bytes]:
@@ -145,19 +236,21 @@ def read_license(license_id: str, roots: dict[str, Path], within: str) -> bytes 
 
 
 def complete(manifest: dict, roots: dict[str, Path]) -> dict[str, bytes]:
-    """Add the header licenses and the referred files; return the texts copied from comments."""
+    """Add the header licenses, notices and referred files; return the texts that are not whole files."""
     def add(license_id: str, data: bytes | None, missing: str) -> None:
         if data is None:
             raise ValueError(missing)
         manifest["licenses"].setdefault(license_id, {"sha256": hashlib.sha256(data).hexdigest(),
                                                      "text": data.decode("utf-8", errors="replace")})
 
-    texts, needs = header_texts(input_files(manifest, roots))
+    inputs = input_files(manifest, roots)
+    texts, needs = header_texts(inputs)
+    texts[NOTICES] = notices(inputs, manifest, needs, roots)
     apache = read_license(APACHE_SOURCE, roots, ".") or b""
     if b"Version 2.0, January 2004" not in apache or b"END OF TERMS AND CONDITIONS" not in apache:
         raise ValueError(f"{APACHE_SOURCE} is not the full Apache 2.0 text")
     texts[APACHE_LICENSE] = apache
-    for license_id in HEADER_LICENSES:
+    for license_id in REQUIRED:
         within = posixpath.dirname(license_id.partition(":")[2])
         add(license_id, texts.get(license_id) or read_license(license_id, roots, within),
             f"license {license_id} of the compiled headers is not in its checkout")
@@ -165,11 +258,14 @@ def complete(manifest: dict, roots: dict[str, Path]) -> dict[str, bytes]:
     for library in manifest["static_archives"].values():
         compiled = {needs[file_id] for file_id in needs if file_id not in manifest["files"]
                     or set(manifest["files"][file_id]["licenses"]) <= set(library["licenses"])}
-        library["licenses"] = sorted({*library["licenses"], DAWN_LICENSE, EMSCRIPTEN_LICENSE, *compiled})
+        library["licenses"] = sorted({*library["licenses"], DAWN_LICENSE, EMSCRIPTEN_LICENSE,
+                                      NOTICES, *compiled})
     rows = [(row, row.get("origin")) for row in manifest["zip_members"]]
     for row, file_id in rows + [(row, file_id) for file_id, row in manifest["files"].items()]:
         if file_id in needs:
             row["licenses"] = sorted({*row["licenses"], needs[file_id]})
+        if file_id in inputs and copyright_lines(inputs[file_id]):
+            row["licenses"] = sorted({*row["licenses"], NOTICES})
     for license_id in sorted(covering(manifest)):
         within = posixpath.dirname(license_id.partition(":")[2])
         for ref in references(license_id, manifest["licenses"][license_id]["text"]):
@@ -211,6 +307,9 @@ def file_sha256(path: Path) -> str:
 def pack(archive: Path, manifest: dict, roots: dict[str, Path]) -> int:
     if manifest.get("exhaustive") is not True or manifest["archive"]["sha256"] != file_sha256(archive):
         raise ValueError("packing needs an exhaustive manifest of this exact archive")
+    with zipfile.ZipFile(archive) as bundle:
+        if any(name.startswith(LICENSE_DIR) for name in bundle.namelist()):
+            raise ValueError(f"archive already has files under {LICENSE_DIR}")
     manifest = copy.deepcopy(manifest)
     texts = complete(manifest, roots)
     index = build_index(manifest)
@@ -222,8 +321,6 @@ def pack(archive: Path, manifest: dict, roots: dict[str, Path]) -> int:
         entries[member_path(row["id"])] = data
     entries[INDEX] = (json.dumps(index, sort_keys=True, indent=1) + "\n").encode()
     with zipfile.ZipFile(archive, "a") as bundle:
-        if any(name.startswith(LICENSE_DIR) for name in bundle.namelist()):
-            raise ValueError(f"archive already has files under {LICENSE_DIR}")
         for name, data in sorted(entries.items()):
             info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
             info.create_system, info.external_attr = 3, 0o100644 << 16
@@ -231,7 +328,7 @@ def pack(archive: Path, manifest: dict, roots: dict[str, Path]) -> int:
     return len(index["licenses"])
 
 
-def check(archive: Path, manifest: dict | None = None) -> list[str]:
+def check(archive: Path, manifest: dict | None = None, roots: dict[str, Path] | None = None) -> list[str]:
     """Every reason the archive does not carry the license texts it should."""
     problems = []
     with zipfile.ZipFile(archive) as bundle:
@@ -244,7 +341,7 @@ def check(archive: Path, manifest: dict | None = None) -> list[str]:
     if not files:
         problems.append(f"there are no license files under {LICENSE_DIR}")
     problems += [f"the archive has no {license_id}, which its compiled headers need"
-                 for license_id in HEADER_LICENSES if member_path(license_id) not in digests]
+                 for license_id in REQUIRED if member_path(license_id) not in digests]
 
     index = None
     if index_data is None:
@@ -296,6 +393,8 @@ def check(archive: Path, manifest: dict | None = None) -> list[str]:
             problems.append(f"no license text for {row['id']}")
         elif digests[name] != row["sha256"]:
             problems.append(f"license text for {row['id']} differs from the manifest's sha256")
+    if roots:
+        problems += missing_notices(input_files(manifest, roots), list(files.values()))
     if index is not None and index != expected:
         problems.append("the license index disagrees with the manifest")
     return problems
@@ -307,20 +406,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("command", choices=("pack", "check"))
     parser.add_argument("archive", type=Path)
     parser.add_argument("--manifest", type=Path)
-    parser.add_argument("--source-root", type=Path, help="Skia checkout (pack)")
-    parser.add_argument("--toolchain-root", type=Path, help="the active emsdk's upstream directory (pack)")
+    parser.add_argument("--source-root", type=Path, help="Skia checkout")
+    parser.add_argument("--toolchain-root", type=Path, help="the active emsdk's upstream directory")
     parser.add_argument("--builder-root", type=Path, default=Path(__file__).resolve().parents[1])
     args = parser.parse_args(argv)
     try:
         manifest = json.loads(args.manifest.read_bytes()) if args.manifest else None
+        given = [args.source_root, args.toolchain_root]
+        if (args.command == "pack" or any(given)) and None in (manifest, *given):
+            parser.error("--manifest, --source-root and --toolchain-root go together, and pack needs them")
+        roots = {"source": args.source_root, "builder": args.builder_root,
+                 "toolchain": args.toolchain_root} if all(given) else None
         if args.command == "pack":
-            if None in (manifest, args.source_root, args.toolchain_root):
-                parser.error("pack needs --manifest, --source-root and --toolchain-root")
-            count = pack(args.archive, manifest, {"source": args.source_root, "builder": args.builder_root,
-                                                  "toolchain": args.toolchain_root})
+            count = pack(args.archive, manifest, roots)
             print(f"archive-licenses: added {count} license files to {args.archive}")
             return 0
-        problems = check(args.archive, manifest)
+        problems = check(args.archive, manifest, roots)
     except (OSError, ValueError, KeyError, zipfile.BadZipFile) as error:
         problems = [str(error)]
     for problem in problems:

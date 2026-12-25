@@ -18,6 +18,7 @@ from unittest import mock
 
 import verify_wasm_graphite
 import write_legal_manifest
+from test_verify_wasm_graphite import COMPLETE_SYMBOLS
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("build_skia", ROOT / "build-skia.py")
@@ -141,16 +142,9 @@ class PackageTests(unittest.TestCase):
 
     def metadata(self, root: Path) -> Path:
         args = root / "gn_args.txt"
-        args.write_text("""skia_enable_graphite = true
-            skia_enable_ganesh = false
-            skia_use_dawn = true
-            skia_use_webgpu = true
-            skia_use_webgl = false
-            skia_use_gl = false
-            skia_use_vulkan = false
-            target_os = "wasm"
-            target_cpu = "wasm"
-            """, encoding="utf-8")
+        script = build_skia.SkiaBuildScript.__new__(build_skia.SkiaBuildScript)
+        script.config, script.platform, script.variant = "Release", "wasm", "graphite-webgpu"
+        args.write_text(script.generate_gn_args_summary("wasm32"), encoding="utf-8")
         output = root / "metadata.json"
         subprocess.run([sys.executable, str(ROOT / "tools/write_graphite_metadata.py"), str(output),
                         "--skia-commit", "a" * 40, "--dawn-commit", "b" * 40, "--milestone", "161",
@@ -158,10 +152,8 @@ class PackageTests(unittest.TestCase):
         return output
 
     def test_metadata_names_both_patches_and_the_verifier_checks_both(self):
-        symbols = ("0 T skgpu::graphite::ContextFactory::MakeDawn(int)\n"
-                   "         U wgpuDeviceCreateBuffer\n")
         with tempfile.TemporaryDirectory() as directory, \
-                mock.patch.object(verify_wasm_graphite, "symbols", return_value=symbols):
+                mock.patch.object(verify_wasm_graphite, "symbols", return_value=COMPLETE_SYMBOLS):
             root = Path(directory)
             metadata = self.metadata(root)
             self.assertEqual(json.loads(metadata.read_text(encoding="utf-8"))["patches"],
@@ -172,6 +164,10 @@ class PackageTests(unittest.TestCase):
                 archive = root / "slice.zip"
                 with zipfile.ZipFile(archive, "w") as bundle:
                     bundle.writestr(verify_wasm_graphite.METADATA_PATH, metadata.read_bytes())
+                    for name in verify_wasm_graphite.PROMISED:
+                        bundle.writestr(verify_wasm_graphite.LIBRARY_DIR + name, b"")
+                    for name in verify_wasm_graphite.HEADERS:
+                        bundle.writestr(verify_wasm_graphite.HEADER_DIR + name, b"")
                     bundle.writestr(BASE.name, BASE.read_bytes())
                     if fast is not None:
                         bundle.writestr(FAST.name, fast)

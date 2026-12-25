@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import tempfile
 import unittest
@@ -17,6 +18,21 @@ GRAPHITE_SYMBOLS = (
 )
 
 
+def listing(skip=(None, None)):
+    """What symbols() returns for a complete archive, less one promised symbol."""
+    text = GRAPHITE_SYMBOLS
+    for library, names in verify_wasm_graphite.PROMISED.items():
+        text += f"library {verify_wasm_graphite.LIBRARY_DIR}{library}\n"
+        for name in names:
+            if (library, name) != skip:
+                shown = "D icudt78_dat" if name == "icudt#_dat" else f"T {name}" + ("int)" if name.endswith("(") else "")
+                text += f"00000001 {shown}\n"
+    return text
+
+
+COMPLETE_SYMBOLS = listing()
+
+
 class GraphiteVerifierTests(unittest.TestCase):
     def metadata(self, root, **changes):
         value = {"backend": "graphite-webgpu", "patched": True, "gn_args": {
@@ -29,7 +45,12 @@ class GraphiteVerifierTests(unittest.TestCase):
         path.write_text(json.dumps(value))
         return path
 
-    def add_patches(self, bundle):
+    def add_patches(self, bundle, skip=None):
+        paths = [verify_wasm_graphite.LIBRARY_DIR + name for name in verify_wasm_graphite.PROMISED]
+        paths += [verify_wasm_graphite.HEADER_DIR + name for name in verify_wasm_graphite.HEADERS]
+        for path in paths:
+            if path != skip:
+                bundle.writestr(path, b"")
         for name in verify_wasm_graphite.PATCHES:
             bundle.writestr(name, b"patch")
 
@@ -46,7 +67,7 @@ class GraphiteVerifierTests(unittest.TestCase):
                 with zipfile.ZipFile(archive, "w") as bundle:
                     self.add_patches(bundle)
                     bundle.writestr(verify_wasm_graphite.METADATA_PATH, metadata.read_bytes())
-                with patch.object(verify_wasm_graphite, "symbols", return_value=GRAPHITE_SYMBOLS):
+                with patch.object(verify_wasm_graphite, "symbols", return_value=COMPLETE_SYMBOLS):
                     problems = verify_wasm_graphite.verify(archive, metadata)
                 self.assertEqual([] if accepted else [
                     "metadata must name exactly these Skia patches, in order: "
@@ -64,12 +85,12 @@ class GraphiteVerifierTests(unittest.TestCase):
                 "000000b8 T SkImage::readPixels(GrDirectContext*, SkImageInfo const&, "
                 "void*, unsigned long, int, int, SkImage::CachingHint) const"
             )
-            with patch.object(verify_wasm_graphite, "symbols", return_value=GRAPHITE_SYMBOLS + common_api):
+            with patch.object(verify_wasm_graphite, "symbols", return_value=COMPLETE_SYMBOLS + common_api):
                 self.assertEqual(verify_wasm_graphite.verify(archive, metadata), [])
             for label, symbol in (("GrDirectContext", "GrDirectContext::flushAndSubmit()"),
                                   ("GrGL", "GrGLGpu::make()")):
-                listing = GRAPHITE_SYMBOLS + f"00000001 T {symbol}"
-                with self.subTest(symbol=symbol), patch.object(verify_wasm_graphite, "symbols", return_value=listing):
+                text = COMPLETE_SYMBOLS + f"00000001 T {symbol}"
+                with self.subTest(symbol=symbol), patch.object(verify_wasm_graphite, "symbols", return_value=text):
                     problems = verify_wasm_graphite.verify(archive, metadata)
                     self.assertIn(f"forbidden Ganesh/GL symbols: {label}", problems)
             without_import = GRAPHITE_SYMBOLS.splitlines()[0]
@@ -85,7 +106,7 @@ class GraphiteVerifierTests(unittest.TestCase):
             with zipfile.ZipFile(archive, "w") as bundle:
                 self.add_patches(bundle)
                 bundle.writestr(verify_wasm_graphite.METADATA_PATH, metadata.read_bytes())
-            with patch.object(verify_wasm_graphite, "symbols", return_value=GRAPHITE_SYMBOLS):
+            with patch.object(verify_wasm_graphite, "symbols", return_value=COMPLETE_SYMBOLS):
                 self.assertTrue(verify_wasm_graphite.verify(archive, metadata))
 
     def test_symbol_filter_does_not_reject_triangle_names(self):
@@ -97,14 +118,17 @@ class GraphiteVerifierTests(unittest.TestCase):
                 self.add_patches(bundle)
                 bundle.writestr(verify_wasm_graphite.METADATA_PATH, metadata.read_bytes())
             with patch.object(verify_wasm_graphite, "symbols",
-                              return_value=GRAPHITE_SYMBOLS + "00000001 T drawTriangles()"):
+                              return_value=COMPLETE_SYMBOLS + "00000001 T drawTriangles()"):
                 self.assertEqual(verify_wasm_graphite.verify(archive, metadata), [])
 
     def test_metadata_requires_effective_graphite_gn_configuration(self):
-        text = """For wasm32:\n        skia_enable_graphite = true\n        skia_enable_ganesh = false\n        skia_use_dawn = true\n        skia_use_webgpu = true\n        skia_use_webgl = false\n        skia_use_gl = false\n        skia_use_vulkan = false\n        target_os = \"wasm\"\n        target_cpu = \"wasm\"\n"""
+        text = """For wasm32:\n        skia_enable_graphite = true\n        skia_enable_ganesh = false\n        skia_use_dawn = true\n        skia_use_webgpu = true\n        skia_use_webgl = false\n        skia_use_gl = false\n        skia_use_vulkan = false\n        skia_enable_skparagraph = true\n        skia_enable_skottie = true\n        skia_enable_svg = true\n        skia_use_expat = true\n        skia_use_freetype_woff2 = true\n        skia_use_harfbuzz = true\n        skia_use_icu = true\n        target_os = \"wasm\"\n        target_cpu = \"wasm\"\n"""
         self.assertEqual(effective_graphite_args(text)["target_cpu"], "wasm")
         with self.assertRaisesRegex(ValueError, "skia_use_gl"):
             effective_graphite_args(text.replace("skia_use_gl = false", "skia_use_gl = true"))
+        for name in ("skparagraph", "skottie", "svg"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, f"skia_enable_{name}"):
+                effective_graphite_args(text.replace(f"skia_enable_{name} = true", f"skia_enable_{name} = false"))
 
     def test_archive_requires_packaged_metadata(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -114,9 +138,51 @@ class GraphiteVerifierTests(unittest.TestCase):
             with zipfile.ZipFile(archive, "w") as bundle:
                 self.add_patches(bundle)
             with patch.object(verify_wasm_graphite, "symbols",
-                              return_value=GRAPHITE_SYMBOLS):
+                              return_value=COMPLETE_SYMBOLS):
                 problems = verify_wasm_graphite.verify(archive, metadata)
             self.assertTrue(any("packaged metadata" in problem for problem in problems))
+
+    def check(self, text, skip=None):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            metadata = self.metadata(root)
+            archive = root / "slice.zip"
+            with zipfile.ZipFile(archive, "w") as bundle:
+                self.add_patches(bundle, skip)
+                bundle.writestr(verify_wasm_graphite.METADATA_PATH, metadata.read_bytes())
+            with patch.object(verify_wasm_graphite, "symbols", return_value=text):
+                return verify_wasm_graphite.verify(archive, metadata)
+
+    def test_every_promised_library_and_header_must_be_packaged(self):
+        self.assertEqual(self.check(COMPLETE_SYMBOLS), [])
+        for path in (*(verify_wasm_graphite.LIBRARY_DIR + name for name in verify_wasm_graphite.PROMISED),
+                     *(verify_wasm_graphite.HEADER_DIR + name for name in verify_wasm_graphite.HEADERS)):
+            with self.subTest(path=path):
+                self.assertEqual(self.check(COMPLETE_SYMBOLS, skip=path), [f"archive does not contain {path}"])
+
+    def test_every_promised_symbol_must_be_defined_by_its_own_library(self):
+        for library, names in verify_wasm_graphite.PROMISED.items():
+            for name in names:
+                with self.subTest(library=library, name=name):
+                    text = listing(skip=(library, name))
+                    expected = [f"{library} does not define {name}"]
+                    self.assertEqual(self.check(text), expected)
+                    # Neither a reference nor another library's copy counts.
+                    marker = f"library {verify_wasm_graphite.LIBRARY_DIR}{library}\n"
+                    shown = name.replace("#", "78") + ("int)" if name.endswith("(") else "")
+                    self.assertEqual(self.check(text.replace(marker, f"{marker}         U {shown}\n")), expected)
+                    self.assertEqual(self.check(f"{text}library other/libcopy.a\n00000001 T {shown}\n"), expected)
+
+    def test_a_longer_symbol_does_not_stand_in_for_a_promised_one(self):
+        text = COMPLETE_SYMBOLS.replace("T XML_ParserCreate\n", "T XML_ParserCreateNS\n")
+        self.assertEqual(self.check(text), ["libskia.a does not define XML_ParserCreate"])
+
+    def test_the_promise_is_the_library_set_of_the_webgl2_archive(self):
+        path = Path(__file__).resolve().parents[1] / "build-skia.py"
+        spec = importlib.util.spec_from_file_location("build_skia", path)
+        build_skia = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(build_skia)
+        self.assertEqual(set(verify_wasm_graphite.PROMISED), set(build_skia.LIBS["wasm"]))
 
     def test_symbol_extraction_rejects_path_traversal(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -30,6 +30,34 @@ REQUIRED = {
 METADATA_PATH = "build/wasm-graphite-webgpu/metadata.json"
 # In the order the build applies them (GRAPHITE_WASM_PATCHES in build-skia.py).
 PATCHES = ("dawn_graphite_webgpu_emscripten.patch", "graphite_wasm_storage_and_immediates.patch")
+# Every library the archive promises (LIBS["wasm"] in build-skia.py) and symbols
+# each must define itself: several also carry copies of other libraries' objects.
+LIBRARY_DIR = "build/wasm-graphite-webgpu/lib/Release/"
+PROMISED = {
+    "libskia.a": ("SkCanvas::drawPath(", "XML_ParserCreate", "BrotliDecoderDecompress"),
+    "libskparagraph.a": ("skia::textlayout::ParagraphBuilder::make(",),
+    "libskshaper.a": ("SkShapers::HB::ShapeThenWrap(", "hb_shape"),
+    "libskunicode_core.a": ("SkUnicode::convertUtf8ToUtf16(",),
+    # The second is the Unicode data, so no separate icudtl.dat is packaged.
+    "libskunicode_icu.a": ("SkUnicodes::ICU::Make()", "icudt#_dat"),
+    "libsvg.a": ("SkSVGDOM::Builder::make(",),
+    "libskottie.a": ("skottie::Animation::Builder::make(",),
+    "libsksg.a": ("sksg::RenderNode::render(",),
+    "libskresources.a": ("skresources::DataURIResourceProviderProxy::Make(",),
+    "libjsonreader.a": ("skjson::DOM::DOM(",),
+}
+HEADER_DIR = "build/include/"
+HEADERS = (
+    "include/core/SkCanvas.h",
+    "modules/skparagraph/include/ParagraphBuilder.h",
+    "modules/skshaper/include/SkShaper.h",
+    "modules/skunicode/include/SkUnicode_icu.h",
+    "modules/svg/include/SkSVGDOM.h",
+    "modules/skottie/include/Skottie.h",
+    "modules/sksg/include/SkSGRenderNode.h",
+    "modules/skresources/include/SkResources.h",
+    "modules/jsonreader/SkJSONReader.h",
+)
 
 
 def symbols(archive: Path) -> str:
@@ -58,8 +86,22 @@ def symbols(archive: Path) -> str:
             result = subprocess.run(["llvm-nm", "-C", str(library)], capture_output=True, text=True)
             if result.returncode:
                 raise ValueError(f"llvm-nm failed for {library.name}: {result.stderr.strip()}")
-            output.append(result.stdout)
+            output.append(f"library {library.relative_to(root).as_posix()}\n{result.stdout}")
         return "\n".join(output)
+
+
+def undefined_promises(text: str) -> list[str]:
+    """Promised symbols that their own library does not define, from ``symbols``."""
+    parts = re.split(r"(?m)^library (\S+)$", text)
+    listings = dict(zip(parts[1::2], parts[2::2]))
+    missing = []
+    for library, names in PROMISED.items():
+        for name in names:
+            pattern = re.escape(name).replace(r"\#", r"\d+")
+            end = "" if name.endswith("(") else "(?!\\S)"
+            if not re.search(rf"(?m)^[0-9a-f]+ [TD] {pattern}{end}", listings.get(LIBRARY_DIR + library, "")):
+                missing.append(f"{library} does not define {name}")
+    return missing
 
 
 def verify(archive: Path, metadata: Path) -> list[str]:
@@ -88,6 +130,9 @@ def verify(archive: Path, metadata: Path) -> list[str]:
                     problems.append("packaged metadata does not match the supplied metadata")
         if [entry.get("file") for entry in patch_entries] != list(PATCHES):
             problems.append("metadata must name exactly these Skia patches, in order: " + ", ".join(PATCHES))
+        for path in (*(LIBRARY_DIR + name for name in PROMISED), *(HEADER_DIR + name for name in HEADERS)):
+            if path not in names:
+                problems.append(f"archive does not contain {path}")
         for entry in patch_entries:
             patch_name = entry.get("file")
             expected_digest = entry.get("sha256")
@@ -103,6 +148,7 @@ def verify(archive: Path, metadata: Path) -> list[str]:
     missing = [name for name, pattern in REQUIRED.items() if not pattern.search(text)]
     if missing:
         problems.append("missing required symbols: " + ", ".join(missing))
+    problems += undefined_promises(text)
     found = [name for name, pattern in FORBIDDEN if pattern.search(text)]
     if found:
         problems.append("forbidden Ganesh/GL symbols: " + ", ".join(found))

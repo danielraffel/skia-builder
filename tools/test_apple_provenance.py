@@ -235,6 +235,23 @@ class LegalManifestTests(unittest.TestCase):
         self.assertEqual(matches[0][0], "arm64")
         self.assertTrue(graph.sources[manifest_tool.os.path.realpath(matches[0][1])])
 
+    def test_harfbuzz_brings_the_notice_its_license_names(self):
+        harfbuzz = self.src / "third_party" / "externals" / "harfbuzz"
+        (harfbuzz / "src" / "ms-use").mkdir(parents=True)
+        (harfbuzz / "COPYING").write_text("Old MIT\n")
+        notice = harfbuzz / "src" / "ms-use" / "COPYING"
+        prefix = "source:third_party/externals/harfbuzz/"
+        for text, ids, gaps in (("Microsoft MIT\n", ["COPYING", "src/ms-use/COPYING"], []),
+                                (None, ["COPYING"], [{"kind": "license-missing",
+                                                      "path": prefix + "src/ms-use/COPYING"}])):
+            with self.subTest(notice=text):
+                notice.write_text(text) if text else notice.unlink()
+                graph = manifest_tool.BuildGraph(self.src, {}, "ninja")
+                self.assertEqual(graph.license_for(graph.source_root / "third_party/externals/harfbuzz/src"),
+                                 [prefix + name for name in ids])
+                self.assertEqual(sorted(graph.licenses), [prefix + name for name in ids])
+                self.assertEqual(graph.gaps, gaps)
+
     def ndk_cpufeatures_package(self):
         """Compile a source from inside a toolchain root into libskia.a, as the NDK's cpufeatures is."""
         ndk = self.tmp / "ndk"

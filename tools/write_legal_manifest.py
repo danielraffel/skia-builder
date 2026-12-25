@@ -32,8 +32,8 @@ listed under ``toolchain_inputs`` with their digests.  They are not sources
 this build redistributes, so they are recorded rather than counted as gaps.
 
 License attribution is the nearest ancestor directory, inside the source tree,
-that holds a license or notice file; ``license_resolution`` names that rule so
-a reviewer knows what was inferred.  A generated file is attributed through
+that holds a license or notice file, plus the notices in ``EXTRA_LICENSES``;
+``license_resolution`` names that rule so a reviewer knows what was inferred.  A generated file is attributed through
 the source path its build directory mirrors.
 
 The manifest contains no timestamps, so the same inputs produce the same
@@ -64,6 +64,9 @@ LICENSE_NAME_RE = re.compile(
     r"^(LICEN[CS]E|COPYING|NOTICE|UNLICENSE|COPYRIGHT)([._-].*)?$", re.IGNORECASE)
 HEX_64 = re.compile(r"^[0-9a-f]{64}$")
 CONTENT_ADDRESSED_RE = re.compile(r"\.legal-manifest\.sha256-([0-9a-f]{64})\.json$")
+# Notices below the license that names them. HarfBuzz compiles tables generated
+# from the files in ms-use, but no source beside them leads there.
+EXTRA_LICENSES = {"third_party/externals/harfbuzz/COPYING": ("src/ms-use/COPYING",)}
 OBJECT_SUFFIXES = (".o", ".obj")
 SKIP_DIRS = {".git", ".cipd", "__pycache__"}
 # Files this repository's build writes into the package; they are governed by
@@ -266,6 +269,13 @@ class BuildGraph:
         if self._relative(directory, self.source_root) is not None:
             names = [name for name in self._entries(directory)
                      if LICENSE_NAME_RE.match(name) and (directory / name).is_file()]
+            for name in list(names):
+                for extra in EXTRA_LICENSES.get(self._relative(directory / name, self.source_root), ()):
+                    if (directory / extra).is_file():
+                        names.append(extra)
+                    else:
+                        rel = self._relative(directory / extra, self.source_root)
+                        self.gaps.append({"kind": "license-missing", "path": f"source:{rel}"})
             if names:
                 for name in names:
                     path = directory / name

@@ -17,6 +17,13 @@ EXPECTED_GN_ARGS = {
     "skia_use_webgl": False,
     "skia_use_gl": False,
     "skia_use_vulkan": False,
+    "skia_enable_skparagraph": True,
+    "skia_enable_skottie": True,
+    "skia_enable_svg": True,
+    "skia_use_expat": True,
+    "skia_use_freetype_woff2": True,
+    "skia_use_harfbuzz": True,
+    "skia_use_icu": True,
     "target_os": "wasm",
     "target_cpu": "wasm",
 }
@@ -46,7 +53,7 @@ def effective_graphite_args(text: str) -> dict[str, object]:
         if values.get(key) != expected
     ]
     if mismatches:
-        raise ValueError("GN summary is not an exclusive Graphite WebGPU configuration: "
+        raise ValueError("GN summary is not a complete Graphite WebGPU configuration: "
                          + "; ".join(mismatches))
     return {key: values[key] for key in EXPECTED_GN_ARGS}
 

@@ -4,6 +4,7 @@
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -186,13 +187,16 @@ class BuildConfigurationTests(unittest.TestCase):
             line.split(" = ", 1)[0]: line.split(" = ", 1)[1]
             for line in summary.splitlines() if " = " in line and not line.startswith("For ")
         }
-        for key, value in {
-            "skia_enable_skottie": "false",
-            "skia_enable_skparagraph": "false",
-            "skia_enable_svg": "false",
-            "skia_use_expat": "false",
-        }.items():
-            self.assertEqual(values[key], value)
+        script.variant = "gpu"
+        webgl = script.generate_gn_args_summary("wasm32")
+        for key in ("skia_enable_skottie", "skia_enable_skparagraph", "skia_enable_svg", "skia_use_expat",
+                    "skia_use_freetype_woff2", "skia_use_harfbuzz", "skia_use_icu", "skia_use_client_icu",
+                    "skia_use_libgrapheme"):
+            with self.subTest(key=key):
+                expected = "false" if key in ("skia_use_client_icu", "skia_use_libgrapheme") else "true"
+                self.assertEqual(values[key], expected)
+                # GN keeps the last assignment.
+                self.assertEqual(re.findall(rf"(?m)^{key} = (\S+)$", webgl)[-1], expected)
 
     def test_emdawn_port_is_enabled_only_for_wasm_graphite(self):
         for platform, variant in (("wasm", "graphite-webgpu"), ("wasm", "gpu"),
@@ -208,13 +212,17 @@ class BuildConfigurationTests(unittest.TestCase):
                         "skia_use_emdawnwebgpu = true" in args, variant == "graphite-webgpu")
                     self.assertNotIn("is_canvaskit = true", args)
 
-    def test_graphite_ninja_targets_skip_disabled_modules(self):
-        script = build_skia.SkiaBuildScript()
-        script.platform, script.variant = "wasm", "graphite-webgpu"
-        with patch.object(build_skia, "TMP_DIR", Path("build/tmp")), \
-                patch.object(build_skia.subprocess, "run") as run:
-            script.build_skia("wasm32")
-        self.assertEqual(run.call_args.args[0][-1], "libskia.wasm.a")
+    def test_graphite_builds_the_same_libraries_as_webgl(self):
+        targets = {}
+        for variant in ("gpu", "graphite-webgpu"):
+            script = build_skia.SkiaBuildScript()
+            script.platform, script.variant = "wasm", variant
+            with patch.object(build_skia, "TMP_DIR", Path("build/tmp")), \
+                    patch.object(build_skia.subprocess, "run") as run:
+                script.build_skia("wasm32")
+            targets[variant] = run.call_args.args[0][3:]
+        self.assertEqual(targets["graphite-webgpu"], targets["gpu"])
+        self.assertIn("libskparagraph.wasm.a", targets["graphite-webgpu"])
 
 
 class WorkflowConfigurationTests(unittest.TestCase):
@@ -223,7 +231,8 @@ class WorkflowConfigurationTests(unittest.TestCase):
         selector = next(step["run"] for step in workflow["jobs"]["select-matrix"]["steps"]
                         if step.get("id") == "select")
         selections = {}
-        for milestone, platforms in (("158", "all"), ("160", "all"), ("160", "wasm")):
+        for milestone, platforms in (("158", "all"), ("160", "all"), ("160", "wasm"),
+                                     ("161", "wasm-wasm32-graphite-webgpu")):
             with tempfile.TemporaryDirectory() as tmp:
                 output = Path(tmp) / "out"
                 subprocess.run(
@@ -238,6 +247,8 @@ class WorkflowConfigurationTests(unittest.TestCase):
         self.assertIn(scalar, selections["158", "all"])
         self.assertEqual(selections["160", "all"], selections["158", "all"] | {simd})
         self.assertEqual(selections["160", "wasm"], {scalar, simd})
+        self.assertEqual(selections["161", "wasm-wasm32-graphite-webgpu"],
+                         {"skia-build-wasm-wasm32-graphite-webgpu-release"})
         files = find_release_files_block(workflow).splitlines()
         self.assertIn("./skia-build-*/provenance-assets/*.json", files)
         self.assertIn("./skia-build-*-attestation/*.sigstore.json", files)

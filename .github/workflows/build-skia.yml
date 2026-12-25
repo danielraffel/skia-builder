@@ -195,13 +195,15 @@ jobs:
               selected = [cell for cell in cells if not cell.get("experimental", False)]
           else:
               selectors = {part.strip() for part in requested.split(",") if part.strip()}
-              # A single cell can also be named <platform>-<arch> (for
-              # example mac-universal), without selecting its siblings.
+              # A single cell can also be named <platform>-<arch> (for example
+              # mac-universal) or <platform>-<arch>-<variant> (for example
+              # wasm-wasm32-graphite-webgpu), without selecting its siblings.
               selected = [
                   cell for cell in cells
                   if cell.get("selector", cell["platform"]) in selectors
                   or (cell["platform"] in selectors and cell.get("selector") is None)
                   or f"{cell['platform']}-{cell.get('arch', '')}" in selectors
+                  or f"{cell['platform']}-{cell.get('arch', '')}-{cell['variant']}" in selectors
               ]
           if not selected:
               raise SystemExit(f"No build cells selected for platforms={requested!r}")
@@ -231,7 +233,7 @@ jobs:
           SELECTOR="${{ matrix.selector || matrix.platform }}"
           CELL="${{ matrix.platform }}-${{ matrix.arch }}"
           case ",$PLATFORMS," in
-            *,all,*|*,"$SELECTOR",*|*,"$CELL",*)
+            *,all,*|*,"$SELECTOR",*|*,"$CELL",*|*,"$CELL-${{ matrix.variant }}",*)
             echo "should_build=true" >> "$GITHUB_OUTPUT"
             ;;
             *)

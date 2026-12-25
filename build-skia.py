@@ -394,7 +394,8 @@ PLATFORM_GN_ARGS = {
 
     # Graphite's WebGPU backend is a separate wasm producer.  Keeping the
     # Ganesh and GL switches explicit makes accidental backend mixing fail in
-    # review and in the slice verifier.
+    # review and in the slice verifier.  Text, SVG, Lottie and font settings
+    # match the WebGL2 archive, so a program can move from one to the other.
     "graphite-webgpu": """
     target_os = "wasm"
     target_cpu = "wasm"
@@ -413,18 +414,19 @@ PLATFORM_GN_ARGS = {
     skia_use_direct3d = false
     skia_use_freetype = true
     skia_use_system_freetype2 = false
+    skia_use_freetype_woff2 = true
     skia_use_harfbuzz = true
     skia_use_system_harfbuzz = false
-    skia_use_expat = false
+    skia_use_expat = true
     skia_use_zlib = true
     skia_use_libpng_decode = true
     skia_use_libjpeg_turbo_decode = true
     skia_use_libwebp_decode = true
-    skia_enable_skottie = false
+    skia_enable_skottie = true
     skia_enable_skshaper = true
-    skia_enable_paragraph = false
-    skia_enable_svg = false
-    skia_use_icu = false
+    skia_enable_skparagraph = true
+    skia_enable_svg = true
+    skia_use_icu = true
     skia_use_client_icu = false
     skia_build_for_debugger = false
     skia_enable_fontmgr_custom_directory = false
@@ -662,12 +664,6 @@ class SkiaBuildScript:
         else:  # Windows
             return BASE_DIR / f"win{variant_suffix}" / "lib"
 
-    def libraries_for_variant(self):
-        """Return only the Ninja/package libraries enabled by this variant."""
-        if self.variant == "graphite-webgpu":
-            return ["libskia.a"]
-        return LIBS[self.platform]
-
     def setup_depot_tools(self):
         if not DEPOT_TOOLS_PATH.exists():
             subprocess.run(["git", "clone", DEPOT_TOOLS_URL, str(DEPOT_TOOLS_PATH)], check=True)
@@ -796,11 +792,6 @@ skia_use_webgl = false
 skia_use_gl = false
 skia_use_vulkan = false
 skia_use_metal = false
-skia_use_expat = false
-skia_enable_skottie = false
-skia_enable_skparagraph = false
-skia_enable_paragraph = false
-skia_enable_svg = false
 """
         if self.variant == "gpu-simd":
             gn_args += "skia_wasm_simd = true\n"
@@ -992,7 +983,7 @@ skia_enable_svg = false
         output_dir = TMP_DIR / f"{self.platform}_{self.config}_{arch}_{self.variant}"
         
         # Get the list of libraries for the current platform
-        libs_to_build = [self.get_ninja_target_name(lib) for lib in self.libraries_for_variant()]
+        libs_to_build = [self.get_ninja_target_name(lib) for lib in LIBS[self.platform]]
         
         # Construct the ninja command with all library targets
         ninja_command = ["ninja", "-C", str(output_dir)] + libs_to_build
@@ -1045,7 +1036,7 @@ skia_enable_svg = false
         dest_dir.mkdir(parents=True, exist_ok=True)
 
         # Copy the libraries
-        for lib in self.libraries_for_variant():
+        for lib in LIBS[self.platform]:
             src_file = src_dir / self.get_built_library_name(lib)
             dest_file = dest_dir / lib
             if src_file.exists():
@@ -1524,11 +1515,6 @@ skia_use_webgpu = true
 skia_use_webgl = false
 skia_use_gl = false
 skia_use_vulkan = false
-skia_use_expat = false
-skia_enable_skottie = false
-skia_enable_skparagraph = false
-skia_enable_paragraph = false
-skia_enable_svg = false
 """
         if self.variant == "gpu-simd":
             gn_args += "skia_wasm_simd = true\n"

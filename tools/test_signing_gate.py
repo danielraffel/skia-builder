@@ -32,11 +32,11 @@ def needed(job: dict) -> list[str]:
     return [needs] if isinstance(needs, str) else needs
 
 
-def run_results(jobs: dict, inputs: dict, ref: str) -> dict[str, str]:
-    """Each job's result when no step fails, by GitHub's rules.
+def run_results(jobs: dict, inputs: dict, ref: str, failing: str = "") -> dict[str, str]:
+    """Each job's result by GitHub's rules, when at most ``failing`` fails, after writing its outputs.
 
     A condition without a status function also requires that no job above it,
-    direct or not, was skipped.
+    direct or not, was skipped or failed.
     """
     results: dict[str, str] = {}
     untouched: dict[str, bool] = {}
@@ -53,7 +53,7 @@ def run_results(jobs: dict, inputs: dict, ref: str) -> dict[str, str]:
         text = text.replace("!cancelled()", "True")
         text = re.sub(r"needs\.([\w-]+)\.result", lambda m: repr(results[m[1]]), text)
         text = re.sub(r"needs\.([\w-]+)\.outputs\.proceed",
-                      lambda m: repr("true" if results[m[1]] == "success" else ""), text)
+                      lambda m: repr("" if results[m[1]] == "skipped" else "true"), text)
         text = re.sub(r"contains\(fromJSON\('([^']*)'\), ('[^']*')\)", r"(\2 in \1)", text)
         text = re.sub(r"contains\(inputs\.(\w+), ('[^']*')\)", lambda m: f"({m[2]} in {inputs[m[1]]!r})", text)
         text = re.sub(r"inputs\.(\w+)", lambda m: repr(inputs[m[1]]), text)
@@ -61,7 +61,7 @@ def run_results(jobs: dict, inputs: dict, ref: str) -> dict[str, str]:
         text = re.sub(r"!(?!=)", " not ", text)
         text = re.sub(r"(?<!')\btrue\b(?!')", "True", text)
         ran = allowed and eval(text.strip(), {"__builtins__": {}})  # the repository's own workflow
-        results[name] = "success" if ran else "skipped"
+        results[name] = "skipped" if not ran else "failure" if name == failing else "success"
 
     for name in jobs:
         visit(name)
@@ -106,6 +106,28 @@ def gate_problems(jobs: dict) -> list[str]:
     return found
 
 
+def failure_problems(jobs: dict) -> list[str]:
+    """Jobs that still run after a job above them failed.
+
+    ``require-signing`` may: it only fails the run. It is not needed when nothing was resolved.
+    """
+    def above(name: str) -> set[str]:
+        return set(needed(jobs[name])).union(*(above(need) for need in needed(jobs[name])))
+
+    found = []
+    release = {**TRIAL, "platforms": "all", "skip_release": False}
+    for inputs, ref in ((release, MAIN), (TRIAL, MAIN), (TRIAL, "refs/heads/trial"),
+                        ({**TRIAL, "platforms": "linux"}, MAIN)):
+        for failing in jobs:
+            results = run_results(jobs, inputs, ref, failing)
+            if results[failing] != "failure":
+                continue
+            found += [f"{name} runs after {failing} failed: {inputs} {ref}" for name in jobs
+                      if failing in above(name) and results[name] != "skipped"
+                      and not (name == "require-signing" and failing != "resolve-skia")]
+    return found
+
+
 class SigningGate(unittest.TestCase):
     def setUp(self):
         self.jobs = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]
@@ -133,6 +155,28 @@ class SigningGate(unittest.TestCase):
         results = run_results(self.jobs, TRIAL, "refs/heads/trial")
         self.assertEqual([name for name, result in results.items() if result == "success"], ["resolve-skia"])
         self.assertNotEqual(gate_problems(self.jobs), [])
+
+    def test_nothing_runs_after_a_failed_job(self):
+        self.assertEqual(failure_problems(self.jobs), [])
+        # Each check is needed: a job can write proceed=true and then fail.
+        for need, names in {
+            "resolve-skia": ("select-matrix", "portable-linux-x64", "require-signing"),
+            "release-preflight": ("resolve-skia",),
+        }.items():
+            for name in names:
+                with self.subTest(name):
+                    jobs = copy.deepcopy(self.jobs)
+                    check = f"needs.{need}.result == 'success' && "
+                    self.assertIn(check, jobs[name]["if"])
+                    jobs[name]["if"] = jobs[name]["if"].replace(check, "")
+                    self.assertIn(f"{name} runs after {need} failed", " ".join(failure_problems(jobs)))
+
+    def test_every_job_that_overrides_the_skip_checks_the_resolver(self):
+        for name, job in self.jobs.items():
+            if name != "resolve-skia" and STATUS_FUNCTION.search(str(job.get("if", ""))):
+                with self.subTest(name):
+                    self.assertIn("resolve-skia", needed(job))
+                    self.assertIn("&& needs.resolve-skia.result == 'success' &&", job["if"])
 
     def test_a_weakened_gate_is_caught(self):
         def edit(job, old, new):

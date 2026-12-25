@@ -227,6 +227,10 @@ class ArchiveLicenseTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "is shipped under Apache-2.0 WITH LLVM-exception"):
             licenses.pack(self.archive, self.manifest(), self.roots)
 
+    def test_a_latin_1_line_leaves_other_names_alone(self):
+        data = "// Copyright 2019 Björk\n".encode() + "// Copyright © 2020 Émile\n".encode("latin-1")
+        self.assertEqual(licenses.copyright_lines(data), ["Copyright 2019 Björk", "Copyright © 2020 Émile"])
+
     def test_a_wrapped_patent_grant_is_copied_whole(self):
         comment = "/*\n * Copyright 2013 Acme\n * grants a Patent\n * License.\n */"
         self.assertEqual(licenses.file_notices(comment.encode())["Copyright 2013 Acme\n * grants a Patent\n * License.\n */"],

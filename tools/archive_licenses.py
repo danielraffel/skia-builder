@@ -131,11 +131,14 @@ def plain(line: str) -> str:
 
 
 def decoded(data: bytes) -> str:
-    """Old sources are Latin-1, where a replaced character would hide a copyright sign."""
-    try:
-        return data.decode("utf-8")
-    except UnicodeDecodeError:
-        return data.decode("latin-1")
+    """Old sources have Latin-1 lines, where a replaced character would hide a copyright sign."""
+    def line(raw: bytes) -> str:
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return raw.decode("latin-1")
+
+    return "".join(line(raw) for raw in data.splitlines(keepends=True))
 
 
 def copyright_lines(data: bytes) -> list[str]:

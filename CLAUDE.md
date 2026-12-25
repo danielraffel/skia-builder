@@ -132,7 +132,7 @@ ghapp workflow run build-skia.yml -f skia_branch=chrome/m152 -f platforms=all -f
 ghapp run list
 ghapp run view <run-id> --log-failed
 
-# Create XCFramework from existing release (without rebuilding)
+# Create an XCFramework from an existing release, as a workflow artifact only
 ghapp workflow run create-xcframework.yml -f release_tag=chrome/m152
 ```
 

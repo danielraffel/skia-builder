@@ -105,8 +105,7 @@ class PublishRefGate(unittest.TestCase):
             )
             with self.subTest(workflow=name):
                 self.assertEqual(ungated(name, wf), [])
-        # create-release, the win-arm64 backfill, the XCFramework upload, the
-        # matched-V8 link reconciler and the two watchdogs. Fewer means the
+        # create-release, the three platform backfills, the matched-V8 link reconciler and the two watchdogs. Fewer means the
         # scan went blind.
         self.assertGreaterEqual(writers, 6)
 
@@ -124,7 +123,6 @@ class PublishRefGate(unittest.TestCase):
             ("watch-skia.yml", "reconcile-matched-v8-links"),
             ("build-skia.yml", "publish-windows-arm64-backfill"),
             ("build-skia.yml", "create-release"),
-            ("create-xcframework.yml", "create-xcframework"),
             ("build-progress-watchdog.yml", "report"),
         ]
         workflows = all_workflows()

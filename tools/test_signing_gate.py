@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import itertools
+import os
 import re
 import subprocess
 import tempfile
@@ -250,6 +251,48 @@ class SigningGate(unittest.TestCase):
                 jobs = copy.deepcopy(self.jobs)
                 change(jobs)
                 self.assertNotEqual(gate_problems(jobs), [])
+
+    def test_a_run_that_would_sign_and_publish_nothing_is_refused_before_the_build(self):
+        step = next(step for step in self.jobs["resolve-skia"]["steps"] if step.get("id") == "lock")
+        self.assertEqual(step["env"]["PLATFORMS"], "${{ inputs.platforms }}")
+        with tempfile.TemporaryDirectory() as td:
+            # The first command after the checks: reaching it means the run was accepted.
+            stub = Path(td) / "python3"
+            stub.write_text("#!/bin/sh\nexit 99\n")
+            stub.chmod(0o755)
+
+            def accepted(inputs, ref):
+                run = subprocess.run(["bash", "-c", step["run"]], cwd=td, capture_output=True, text=True, env={
+                    "PATH": f"{td}{os.pathsep}{os.environ['PATH']}", "GITHUB_REF": ref,
+                    "SKIP_RELEASE": str(inputs["skip_release"]).lower(),
+                    "TEST_MODE": str(inputs["test_mode"]).lower(), "PLATFORMS": inputs["platforms"],
+                    "RELEASE_TAG": inputs["release_tag"], "SKIA_BRANCH": "chrome/m161"})
+                self.assertIn(run.returncode, (1, 99), run.stderr)
+                self.assertEqual(run.returncode == 1, "::error::" in run.stdout)
+                return run.returncode == 99
+
+            empty = [({**inputs, "platforms": ""}, ref) for inputs, ref in dispatches() if inputs["platforms"] == "all"]
+            refused = 0
+            for inputs, ref in [*dispatches(), *empty]:
+                results = run_results(self.jobs, inputs, ref)
+                publishes = any(results[name] == "success" for name in publishers(self.jobs))
+                if inputs["skip_release"]:
+                    expected = True
+                elif ref == MAIN:
+                    expected = publishes or inputs["test_mode"]
+                else:
+                    expected = inputs["platforms"] != "all" and not inputs["release_tag"]
+                refused += ref == MAIN and not expected
+                with self.subTest(inputs=inputs, ref=ref):
+                    self.assertEqual(accepted(inputs, ref), expected)
+            self.assertEqual(refused, 12)
+
+    def test_the_separate_xcframework_workflow_cannot_change_a_release(self):
+        # It does not sign, so what it makes must not reach a release.
+        workflow = yaml.safe_load((WORKFLOWS / "create-xcframework.yml").read_text(encoding="utf-8"))
+        for name, job in workflow["jobs"].items():
+            self.assertEqual(job["permissions"], {"contents": "read"})
+            self.assertEqual(release_writer_reasons(workflow, job), [], name)
 
     def test_a_publishing_run_fails_unless_both_signing_jobs_succeeded(self):
         job = self.jobs["require-signing"]

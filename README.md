@@ -301,6 +301,8 @@ backend.fEnableStorageBuffers = true;  // where you have measured that it helps
 backend.fDisableImmediates = true;     // to turn immediates off
 ```
 
+Storage buffers change some pixels, so reference pictures may need new copies. Compared with uniform buffers in 1024 x 1024 test scenes (headless Chrome 159, Apple GPU), a scene of mixed drawing differed in 331 pixels by 1 of 255 levels. The same scene with more colour stops in its gradients differed in 183,121 pixels, about 17% of the picture, by at most 3 levels; the colours with storage buffers were closer to the exact gradient. Immediates changed no pixel in these scenes.
+
 Neither setting has been tested on Android. Skia cannot tell which operating system it runs on, so an application that wants the untouched path there has to leave storage buffers off and turn immediates off itself:
 
 ```cpp

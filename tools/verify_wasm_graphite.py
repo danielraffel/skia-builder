@@ -28,6 +28,8 @@ REQUIRED = {
     "webgpu": re.compile(r"^\s+U wgpu[A-Z][A-Za-z0-9_]+$", re.MULTILINE),
 }
 METADATA_PATH = "build/wasm-graphite-webgpu/metadata.json"
+# In the order the build applies them (GRAPHITE_WASM_PATCHES in build-skia.py).
+PATCHES = ("dawn_graphite_webgpu_emscripten.patch", "graphite_wasm_storage_and_immediates.patch")
 
 
 def symbols(archive: Path) -> str:
@@ -84,8 +86,8 @@ def verify(archive: Path, metadata: Path) -> list[str]:
             else:
                 if packaged != data:
                     problems.append("packaged metadata does not match the supplied metadata")
-        if not patch_entries:
-            problems.append("metadata must name the applied Skia patches")
+        if [entry.get("file") for entry in patch_entries] != list(PATCHES):
+            problems.append("metadata must name exactly these Skia patches, in order: " + ", ".join(PATCHES))
         for entry in patch_entries:
             patch_name = entry.get("file")
             expected_digest = entry.get("sha256")

@@ -88,7 +88,7 @@ class ApplyTests(unittest.TestCase):
         write_unpatched_sources(self.tree)
         self.apply()
         once = self.sources()
-        self.assertIn("bool fDisableStorageBuffers = false;", once[HEADER])
+        self.assertIn("bool fEnableStorageBuffers = false;", once[HEADER])
         self.assertIn("bool fDisableImmediates = false;", once[HEADER])
         self.assertNotIn("fStorageBufferSupport = false;", once[CAPS])
         self.apply()
@@ -117,6 +117,8 @@ class ContentTests(unittest.TestCase):
                           if line.startswith("+") and not line.startswith("+++"))
         for name in ("EM_ASM", "EM_JS", "emscripten_run_script", "globalThis", "window."):
             self.assertNotIn(name, added)
+        self.assertRegex(added, r"fStorageBufferSupport =\s+backendContext\.fEnableStorageBuffers &&")
+        self.assertIn("!backendContext.fDisableImmediates &&", added)
         # A compatibility mode device reports enough per stage, but rejects the shaders.
         self.assertIn("HasFeature(wgpu::FeatureName::CoreFeaturesAndLimits)", added)
         for limit in ("maxStorageBuffersPerShaderStage", "maxDynamicStorageBuffersPerPipelineLayout"):
@@ -133,6 +135,9 @@ class PackageTests(unittest.TestCase):
                          list(build_skia.GRAPHITE_WASM_PATCHES))
         self.assertEqual(sorted(build_skia.GRAPHITE_WASM_PATCHES), list(build_skia.GRAPHITE_WASM_PATCHES),
                          "apply_patches() goes by name")
+
+    def test_the_verifier_expects_the_patches_the_build_applies(self):
+        self.assertEqual(verify_wasm_graphite.PATCHES, build_skia.GRAPHITE_WASM_PATCHES)
 
     def metadata(self, root: Path) -> Path:
         args = root / "gn_args.txt"

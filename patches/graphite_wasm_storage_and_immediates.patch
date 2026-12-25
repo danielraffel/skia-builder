@@ -6,16 +6,16 @@
  #endif
 +
 +#if defined(__EMSCRIPTEN__)
-+    // In a browser, Graphite reads draw data from storage buffers, and passes its per-pass
-+    // constants as WebGPU immediates, whenever fDevice and the browser support them. These switch
-+    // either one off again; neither can switch one on that the device does not support.
++    // Neither flag can switch on something that fDevice or the browser does not support.
 +    //
-+    // Skia cannot see the operating system or the browser's GPU backend, so the application has to
-+    // decide where not to use them. Set both on Android, where neither has been measured: test for
-+    // navigator.userAgentData?.platform === "Android" || /Android/.test(navigator.userAgent). Graphite
-+    // on native Dawn does not use storage buffers with Vulkan or OpenGL, which browsers also use on
-+    // Linux and ChromeOS.
-+    bool fDisableStorageBuffers = false;
++    // Lets Graphite read draw data from storage buffers. Off by default because Skia cannot see
++    // the operating system or the browser's GPU backend: on native Dawn, Graphite does not use
++    // storage buffers with Vulkan or OpenGL, which browsers use on Android, Linux and ChromeOS.
++    // Turn it on only where it has been measured to help. Output can differ slightly.
++    bool fEnableStorageBuffers = false;
++
++    // Graphite passes its per-pass constants as WebGPU immediates, as it does on native Dawn.
++    // Set this to use a uniform buffer instead.
 +    bool fDisableImmediates = false;
 +#endif
  };
@@ -49,8 +49,8 @@
 -    // needs to have SSBOs disabled. Pessimistically assume we could be. Once the above conditions
 -    // go away in Dawn-native, then we can assume SSBOs are always supported in pure WebGPU too.
 -    fStorageBufferSupport = false;
-+    // WASM doesn't provide a way to query the backend, so the client has to disable SSBOs on the
-+    // ones that are better off without them (see DawnBackendContext).
++    // WASM doesn't provide a way to query the backend, so the client has to enable SSBOs where
++    // they help (see DawnBackendContext).
 +    //
 +    // DawnSharedContext::createUniformBuffersBindGroupLayout() declares two SSBOs, both with dynamic
 +    // offsets and both visible to either stage: the combined uniforms and the storage buffer. The
@@ -61,7 +61,7 @@
 +    // that mode rejects. Browsers that predate the feature keep uniform buffers as well.
 +    constexpr uint32_t kNumStorageBuffers = 2;
 +    fStorageBufferSupport =
-+            !backendContext.fDisableStorageBuffers &&
++            backendContext.fEnableStorageBuffers &&
 +            backendContext.fDevice.HasFeature(wgpu::FeatureName::CoreFeaturesAndLimits) &&
 +            limits.maxStorageBuffersPerShaderStage >= kNumStorageBuffers &&
 +            limits.maxDynamicStorageBuffersPerPipelineLayout >= kNumStorageBuffers;

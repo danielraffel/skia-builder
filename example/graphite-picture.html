@@ -4,17 +4,38 @@
 <body style="margin:0">
 <canvas id="picture" width="256" height="256"></canvas>
 <script>
-// Fixed points: background, solid rectangle, two shader positions, and the
-// mirror images of the rectangles so a flipped picture cannot pass.
-const points = {
-  background: [8, 8],
-  solidRect: [64, 56],
-  shaderNear: [140, 156],
-  shaderFar: [220, 200],
-  mirrorOfSolid: [64, 200],
-  mirrorOfShader: [180, 68],
+// Fixed points per scene. Besides the shapes themselves they cover places that
+// must stay empty, so a flipped or misplaced picture cannot pass.
+const scenes = {
+  rects: {
+    background: [8, 8], solidRect: [64, 56], shaderNear: [140, 156], shaderFar: [220, 200],
+    mirrorOfSolid: [64, 200], mirrorOfShader: [180, 68],
+  },
+  // "LT" at x 16, baseline 80: the corners each letter leaves open are empty.
+  text: {
+    background: [8, 8], stemOfL: [26, 50], footOfL: [42, 74], openCornerOfL: [42, 50],
+    barOfT: [74, 38], stemOfT: [86, 62], openCornerOfT: [72, 62], belowBaseline: [26, 90],
+  },
+  images: {
+    rawTopLeft: [48, 48], rawTopRight: [80, 48], rawBottomLeft: [48, 80], rawBottomRight: [80, 80],
+    leftOfRaw: [30, 48], rightOfRaw: [97, 48],
+    pngTopLeft: [161, 41], pngTopRight: [166, 41], pngBottomLeft: [161, 46],
+    pngBottomRight: [166, 46], rightOfPng: [170, 41],
+  },
+  animation: {},
 };
-const report = { adapter: null, errors: [], samples: null, firstPictureMs: null, failure: null };
+// The 24 px square starts at x 8 and moves 1 px per frame.
+const chosen = [0, 40, 80, 120, 160];
+chosen.forEach((frame, i) => {
+  scenes.animation["frame" + frame] = [20 + frame, 162];
+  if (i) scenes.animation["left" + frame] = [20 + chosen[i - 1], 162];
+});
+// The text is redrawn every frame, so its stem must still be there at the end.
+scenes.animation.textAtEnd = [26, 50];
+const options = new URLSearchParams(location.search);
+const scene = options.get("scene") || "rects";
+const report = { adapter: null, errors: [], samples: null, firstPictureMs: null, failure: null,
+                 inkPixels: null, animation: null };
 let device = null;
 let done;
 window.pictureResult = new Promise((resolve) => { done = resolve; });
@@ -46,22 +67,51 @@ if (navigator.gpu) {
   };
 }
 
+// Must run in the task that submitted the frame, before its texture expires.
+const sample = (names) => {
+  const copy = new OffscreenCanvas(256, 256).getContext("2d");
+  copy.drawImage(document.getElementById("picture"), 0, 0);
+  report.samples = report.samples || {};
+  for (const name of names) {
+    const [x, y] = scenes[scene][name];
+    report.samples[name] = { x, y, rgba: [...copy.getImageData(x, y, 1, 1).data] };
+  }
+  return copy;
+};
+
 var Module = {
-  drawNothing: new URLSearchParams(location.search).get("draw") === "none",
+  options,
   printErr: (text) => report.errors.push(text),
   onAbort: (what) => publish("abort: " + what),
   pageFailed: (reason) => publish(reason),
+  pageFrame: (frame, ms, heapBytes, heapInUse) => {
+    const animation = report.animation ||= { frames: 0, timestamps: [], frameMs: [], heap: [] };
+    animation.frames++;
+    animation.timestamps.push(document.timeline.currentTime);
+    animation.frameMs.push(ms);
+    animation.heap.push({ bytes: heapBytes, inUse: heapInUse });
+    if (chosen.includes(frame)) {
+      sample([`frame${frame}`, ...(frame ? [`left${frame}`] : []),
+              ...(frame === chosen.at(-1) ? ["textAtEnd"] : [])]);
+    }
+    // A deliberate validation error, to prove that one is noticed mid-animation.
+    if (frame === 50 && options.has("gpu-error")) device.createBuffer({ size: 16, usage: 0 });
+  },
   pageSubmitted: () => {
-    // Read the canvas before its texture expires at the end of this task.
-    const copy = new OffscreenCanvas(256, 256).getContext("2d");
-    copy.drawImage(document.getElementById("picture"), 0, 0);
-    report.samples = {};
-    for (const [name, [x, y]] of Object.entries(points)) {
-      report.samples[name] = { x, y, rgba: [...copy.getImageData(x, y, 1, 1).data] };
+    if (scene !== "animation") {
+      const copy = sample(Object.keys(scenes[scene]));
+      if (scene === "text") {
+        // Every pixel that is not background, so stray ink anywhere counts.
+        const data = copy.getImageData(0, 0, 256, 256).data;
+        report.inkPixels = 0;
+        for (let i = 0; i < data.length; i += 4) {
+          if ([32, 96, 160].some((c, k) => Math.abs(data[i + k] - c) > 2)) report.inkPixels++;
+        }
+      }
     }
     // Validation errors arrive late, so publish after the queue drains.
     device.queue.onSubmittedWorkDone().then(() => {
-      report.firstPictureMs = performance.now();
+      report.firstPictureMs = scene === "animation" ? null : performance.now();
       setTimeout(publish, 100);
     }, (e) => publish("queue failed: " + e.message));
   },

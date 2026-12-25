@@ -574,13 +574,18 @@ jobs:
           set -euo pipefail
           package_dir="build/${{ matrix.platform }}-${{ matrix.variant }}"
           mkdir -p "$package_dir"
-          cp patches/dawn_graphite_webgpu_emscripten.patch "$package_dir/"
+          # Every patch the build applied, in the order it applied them.
+          patch_args=()
+          for patch in dawn_graphite_webgpu_emscripten graphite_wasm_storage_and_immediates; do
+            cp "patches/$patch.patch" "$package_dir/"
+            patch_args+=(--patch "$package_dir/$patch.patch")
+          done
           emsdk_version="$(sed -n "s/^EMSDK_VERSION = ['\"]\([^'\"]*\)['\"]/\1/p" build/src/skia/bin/activate-emsdk)"
           : "${emsdk_version:?the producer emsdk pin is missing}"
           python3 tools/write_graphite_metadata.py "$package_dir/metadata.json" \
             --skia-commit "$SKIA_REVISION" --dawn-commit "$DAWN_REVISION" \
             --milestone "${{ needs.resolve-skia.outputs.milestone }}" \
-            --emsdk-version "$emsdk_version" --patch "$package_dir/dawn_graphite_webgpu_emscripten.patch" \
+            --emsdk-version "$emsdk_version" "${patch_args[@]}" \
             --gn-args-file "$package_dir/gn_args.txt"
           rm -f "${{ steps.archive.outputs.name }}.zip"
           zip -r "${{ steps.archive.outputs.name }}.zip" build/include "$package_dir"

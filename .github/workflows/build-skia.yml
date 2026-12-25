@@ -929,8 +929,9 @@ jobs:
     # A signature is a permanent public record, and nothing is published from
     # another ref, so only a run on main signs. It signs with skip_release too,
     # because rebind-provenance.yml and publish-apple-build.yml publish from it.
-    needs: [resolve-skia, build-skia]
-    if: ${{ !cancelled() && needs.resolve-skia.result == 'success' && needs.build-skia.result == 'success' && github.ref == 'refs/heads/main' }}
+    # Only a full release builds the XCFramework; it is signed here when it exists.
+    needs: [resolve-skia, build-skia, create-xcframework]
+    if: ${{ !cancelled() && needs.resolve-skia.result == 'success' && needs.build-skia.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.create-xcframework.result) && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -942,6 +943,12 @@ jobs:
         with:
           pattern: skia-build-*-release
           path: cells
+      - name: Download the XCFramework
+        if: needs.create-xcframework.result == 'success'
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: Skia.xcframework
+          path: xcframework
       - name: List the attested subjects
         id: subjects
         run: |
@@ -978,6 +985,11 @@ jobs:
               sed -E 's#  (provenance-assets/)?#  #' >> subjects.sha256
             echo "$name" >> cells.txt
           done
+          # The XCFramework is made from the Apple cells and has no records of its own.
+          if [ -f xcframework/Skia.xcframework.zip ]; then
+            (cd xcframework && sha256sum Skia.xcframework.zip) >> subjects.sha256
+            echo Skia.xcframework >> cells.txt
+          fi
           cat subjects.sha256
           if [ ! -s subjects.sha256 ]; then
             echo "no Apple cell produced provenance records" >> "$GITHUB_STEP_SUMMARY"

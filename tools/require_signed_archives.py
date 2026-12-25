@@ -3,7 +3,8 @@
 
 Given the downloaded artifacts of a build-skia.yml run, every
 ``skia-build-*/skia-build-*.zip`` must have exactly one attestation bundle that
-covers it and the provenance records beside it.
+covers it and the provenance records beside it. So must the XCFramework, which
+every full release publishes and which has no records.
 """
 from __future__ import annotations
 
@@ -15,11 +16,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_attestation_bundle import problems_for  # noqa: E402
 
 
+XCFRAMEWORK = "Skia.xcframework/Skia.xcframework.zip"
+
+
 def problems(root: Path) -> list[str]:
     archives = sorted(root.glob("skia-build-*/skia-build-*.zip"))
     if not archives:
         return [f"no archives under {root}"]
     found = []
+    if (root / XCFRAMEWORK).is_file():
+        archives.append(root / XCFRAMEWORK)
+    else:
+        found.append(f"{XCFRAMEWORK} is missing")
     for archive in archives:
         bundles = sorted(root.glob(
             f"skia-build-*-attestation/{archive.stem}.provenance-attestation.sha256-*.sigstore.json"))

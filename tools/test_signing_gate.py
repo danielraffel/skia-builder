@@ -180,6 +180,21 @@ class SigningGate(unittest.TestCase):
                 results = run_results(self.jobs, {**TRIAL, "platforms": platforms}, MAIN, failing)
                 self.assertEqual((results["portable-linux-x64"], results["attest-native"]), (portable, signed))
 
+    def test_apple_signing_waits_for_the_xcframework_when_there_is_one(self):
+        release = {**TRIAL, "platforms": "all", "skip_release": False}
+        for inputs, failing, framework, signed in (
+                (release, "", "success", "success"),
+                (TRIAL, "", "skipped", "success"),
+                (release, "create-xcframework", "failure", "skipped")):
+            with self.subTest(framework=framework):
+                results = run_results(self.jobs, inputs, MAIN, failing)
+                self.assertEqual((results["create-xcframework"], results["attest-apple"]), (framework, signed))
+        steps = self.jobs["attest-apple"]["steps"]
+        download = next(i for i, s in enumerate(steps) if s.get("with", {}).get("name") == "Skia.xcframework")
+        self.assertEqual(steps[download]["if"], "needs.create-xcframework.result == 'success'")
+        self.assertEqual(steps[download]["with"]["path"], "xcframework")
+        self.assertLess(download, next(i for i, s in enumerate(steps) if s.get("id") == "subjects"))
+
     def test_a_full_release_runs_every_job_but_the_backfills(self):
         results = run_results(self.jobs, {**TRIAL, "platforms": "all", "skip_release": False}, MAIN)
         self.assertEqual({name for name, result in results.items() if result == "skipped"},
@@ -272,13 +287,41 @@ class SignedArchives(unittest.TestCase):
             bundles = self.root / f"skia-build-{signer}-attestation"
             bundles.mkdir()
             write_bundle(bundles, name, {path.name: sha256_file(path) for path in files})
+        self.framework = self.root / "Skia.xcframework/Skia.xcframework.zip"
+        self.framework.parent.mkdir()
+        self.framework.write_text("framework")
+        self.framework_bundle = write_bundle(self.root / "skia-build-apple-attestation", "Skia.xcframework",
+                                             {self.framework.name: sha256_file(self.framework)})
+
+    def test_the_xcframework_needs_its_own_signature(self):
+        self.framework.write_text("changed")
+        self.assertIn("does not attest Skia.xcframework.zip", " ".join(require_signed_archives.problems(self.root)))
+        self.framework_bundle.unlink()
+        self.assertEqual(require_signed_archives.problems(self.root),
+                         ["Skia.xcframework.zip: expected one attestation bundle, found 0"])
+        self.framework.unlink()
+        self.assertEqual(require_signed_archives.problems(self.root),
+                         ["Skia.xcframework/Skia.xcframework.zip is missing"])
+
+    def test_every_archive_the_release_publishes_is_checked(self):
+        steps = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["create-release"]["steps"]
+        files = next(s["env"]["RELEASE_FILES"] for s in steps if "RELEASE_FILES" in s.get("env", {})).split()
+        archives = [path for path in files if path.endswith(".zip")]
+        self.assertGreater(len(archives), 10)
+        with tempfile.TemporaryDirectory() as unsigned:
+            for path in archives:
+                (Path(unsigned) / path).parent.mkdir(parents=True)
+                (Path(unsigned) / path).touch()
+            found = require_signed_archives.problems(Path(unsigned))
+        self.assertEqual(sorted(found), sorted(
+            f"{Path(path).name}: expected one attestation bundle, found 0" for path in archives))
 
     def test_signed_archives_pass(self):
         self.assertEqual(require_signed_archives.problems(self.root), [])
 
     def test_an_unsigned_archive_is_refused(self):
-        for signer in self.NAMES.values():
-            next((self.root / f"skia-build-{signer}-attestation").iterdir()).unlink()
+        for name, signer in self.NAMES.items():
+            next((self.root / f"skia-build-{signer}-attestation").glob(f"{name}.*")).unlink()
         found = require_signed_archives.problems(self.root)
         self.assertEqual(len(found), 2, found)
         self.assertIn("expected one attestation bundle, found 0", found[0])

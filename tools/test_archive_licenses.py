@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -398,6 +399,38 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("archive_licenses.py check", steps[check]["run"])
         self.assertLess(check, names.index("Guard published assets"))
         self.assertLess(check, names.index("Create release from verified artifacts"))
+
+    def test_the_release_step_fails_without_its_archive_or_manifest(self):
+        jobs = yaml.safe_load((REPO / ".github/workflows/build-skia.yml").read_text())["jobs"]
+        script = next(step for step in jobs["create-release"]["steps"]
+                      if step.get("name") == "Require license texts in the Graphite WebGPU archive")["run"]
+        name = "skia-build-wasm-wasm32-graphite-webgpu-release"
+
+        def run(milestone, archives=1, manifests=1):
+            """The step in a folder with these files; the checker only records its arguments."""
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / name / "provenance-assets").mkdir(parents=True)
+                for n in range(archives):
+                    (root / name / f"a{n}.zip").touch()
+                for n in range(manifests):
+                    (root / name / "provenance-assets" / f"a.legal-manifest.sha256-{n}.json").touch()
+                (root / "src/tools").mkdir(parents=True)
+                (root / "src/tools/archive_licenses.py").write_text(
+                    "import argparse\np = argparse.ArgumentParser()\np.add_argument('command')\n"
+                    "p.add_argument('archive')\np.add_argument('--manifest')\np.parse_args()\nprint('checked')\n")
+                done = subprocess.run(["bash", "-c", script], cwd=root, capture_output=True, text=True,
+                                      env={**os.environ, "MILESTONE": milestone})
+                return done.returncode == 0, "checked" in done.stdout
+
+        self.assertEqual(run("161"), (True, True))
+        self.assertEqual(run("161", archives=0), (False, False))
+        self.assertEqual(run("161", archives=2), (False, False))
+        self.assertEqual(run("161", manifests=0), (False, False))
+        self.assertEqual(run("161", manifests=2), (False, False))
+        self.assertEqual(run("", archives=0), (False, False))
+        self.assertEqual(run("160", archives=0), (True, False))
+        self.assertEqual(run("160"), (True, True))
 
 
 if __name__ == "__main__":

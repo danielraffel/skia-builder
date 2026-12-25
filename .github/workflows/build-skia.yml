@@ -1478,13 +1478,20 @@ jobs:
 
       - name: Require license texts in the Graphite WebGPU archive
         if: ${{ !inputs.test_mode }}
+        env:
+          MILESTONE: ${{ needs.resolve-skia.outputs.milestone }}
         run: |
           set -euo pipefail
           shopt -s nullglob
-          for archive in ./skia-build-wasm-wasm32-graphite-webgpu-release/*.zip; do
-            python3 src/tools/archive_licenses.py check "$archive" \
-              --manifest "${archive%/*}"/provenance-assets/*.legal-manifest.sha256-*.json
-          done
+          archives=(./skia-build-wasm-wasm32-graphite-webgpu-release/*.zip)
+          # Milestones before 161 have no such archive; from 161 on exactly one must be here.
+          if [ "${#archives[@]}" -eq 0 ] && [ "$MILESTONE" -lt 161 ]; then exit 0; fi
+          if [ "${#archives[@]}" -ne 1 ]; then
+            echo "::error::expected one Graphite WebGPU archive, found ${#archives[@]}"
+            exit 1
+          fi
+          python3 src/tools/archive_licenses.py check "${archives[0]}" \
+            --manifest ./skia-build-wasm-wasm32-graphite-webgpu-release/provenance-assets/*.legal-manifest.sha256-*.json
 
       # Re-running a release for an existing tag must not change published
       # bytes that consumers pinned.  Identical assets are skipped, new assets

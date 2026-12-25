@@ -926,11 +926,11 @@ jobs:
   attest-apple:
     # Runs in test mode too (and finds nothing to attest), so the release job
     # that needs it is never skipped by it.
-    # A signature is a permanent public record, so a trial from a branch makes
-    # none: it can never publish. A main run with skip_release still signs,
+    # A signature is a permanent public record, and nothing is published from
+    # another ref, so only a run on main signs. It signs with skip_release too,
     # because rebind-provenance.yml and publish-apple-build.yml publish from it.
     needs: [resolve-skia, build-skia]
-    if: ${{ !cancelled() && needs.resolve-skia.result == 'success' && needs.build-skia.result == 'success' && !(inputs.skip_release && github.ref != 'refs/heads/main') }}
+    if: ${{ !cancelled() && needs.resolve-skia.result == 'success' && needs.build-skia.result == 'success' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -1017,7 +1017,7 @@ jobs:
   # dispatch builds no Linux), so this job waits for it without requiring it.
   attest-native:
     needs: [resolve-skia, build-skia, portable-linux-x64]
-    if: ${{ !cancelled() && needs.resolve-skia.result == 'success' && needs.build-skia.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.portable-linux-x64.result) && !(inputs.skip_release && github.ref != 'refs/heads/main') }}
+    if: ${{ !cancelled() && needs.resolve-skia.result == 'success' && needs.build-skia.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.portable-linux-x64.result) && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read

@@ -15,9 +15,10 @@ import yaml
 import require_signed_archives
 from check_attestation_bundle import sha256_file
 from test_m160_configuration import write_bundle
-from test_publish_ref_gate import release_writer_reasons
+from test_publish_ref_gate import MAIN_GATE, release_writer_reasons
 
-WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/build-skia.yml"
+WORKFLOWS = Path(__file__).resolve().parents[1] / ".github/workflows"
+WORKFLOW = WORKFLOWS / "build-skia.yml"
 MAIN = "refs/heads/main"
 SIGNERS = ("attest-apple", "attest-native")
 TRIAL = {"skip_release": True, "test_mode": False, "platforms": "win,win-arm64,wasm",
@@ -71,7 +72,7 @@ def run_results(jobs: dict, inputs: dict, ref: str, failing: str = "") -> dict[s
 def dispatches():
     for skip, test, platforms, tag, ref in itertools.product(
             (False, True), (False, True), ("all", "win", "win-x64", "win-arm64", "linux", "wasm"),
-            ("", "chrome/m161"), (MAIN, "refs/heads/trial")):
+            ("", "chrome/m161"), (MAIN, "refs/heads/trial", "refs/tags/chrome/m161")):
         yield {"skip_release": skip, "test_mode": test, "platforms": platforms, "release_tag": tag}, ref
 
 
@@ -99,11 +100,20 @@ def gate_problems(jobs: dict) -> list[str]:
             signed = results[signer] == "success"
             if publishing and not signed:
                 found.append(f"{publishing} would publish without {signer}: {inputs} {ref}")
-            if not signed and not (inputs["skip_release"] and ref != MAIN):
-                found.append(f"{signer} is skipped outside a branch trial: {inputs} {ref}")
+            if signed and ref != MAIN:
+                found.append(f"{signer} signs off main: {inputs} {ref}")
+            if not signed and ref == MAIN:
+                found.append(f"{signer} is skipped on main: {inputs} {ref}")
         if publishing and results["require-signing"] != "success":
             found.append(f"{publishing} would publish without require-signing: {inputs} {ref}")
     return found
+
+
+def can_sign(workflow: dict, job: dict) -> bool:
+    permissions = job["permissions"] if "permissions" in job else workflow.get("permissions")
+    if isinstance(permissions, str):
+        return permissions == "write-all"
+    return any((permissions or {}).get(name) == "write" for name in ("id-token", "attestations"))
 
 
 def failure_problems(jobs: dict) -> list[str]:
@@ -132,9 +142,26 @@ class SigningGate(unittest.TestCase):
     def setUp(self):
         self.jobs = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]
 
-    def test_signing_is_skipped_only_when_nothing_can_be_published(self):
+    def test_every_run_on_main_signs_and_no_other_run_does(self):
         self.assertEqual(len(publishers(self.jobs)), 4)
         self.assertEqual(gate_problems(self.jobs), [])
+
+    def test_every_job_that_can_sign_runs_only_on_main(self):
+        signers = []
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+            for name, job in workflow["jobs"].items():
+                if can_sign(workflow, job):
+                    signers.append((path.name, name))
+                    with self.subTest(workflow=path.name, job=name):
+                        condition = str(job.get("if", "")).strip().removeprefix("${{").removesuffix("}}")
+                        self.assertNotIn("||", condition)
+                        self.assertIn(MAIN_GATE, [part.strip() for part in condition.split("&&")])
+        self.assertEqual(signers, [("build-skia.yml", "attest-apple"), ("build-skia.yml", "attest-native"),
+                                   ("rebind-provenance.yml", "attest")])
+        self.assertTrue(can_sign({"permissions": "write-all"}, {}))
+        self.assertTrue(can_sign({"permissions": {"id-token": "write"}}, {}))
+        self.assertFalse(can_sign({"permissions": {"id-token": "write"}}, {"permissions": {}}))
 
     def test_a_branch_trial_builds_unsigned_and_a_main_rebuild_is_signed(self):
         for ref, signed in (("refs/heads/trial", "skipped"), (MAIN, "success")):
@@ -186,8 +213,9 @@ class SigningGate(unittest.TestCase):
             return apply
 
         for label, change in {
-            "signing skipped on every trial": edit("attest-native", " && github.ref != 'refs/heads/main'", ""),
-            "signing skipped on every branch": edit("attest-apple", "inputs.skip_release && ", ""),
+            "native signing off main": edit("attest-native", " && github.ref == 'refs/heads/main'", ""),
+            "Apple signing off main": edit("attest-apple", " && github.ref == 'refs/heads/main'", ""),
+            "no signing on main with skip_release": edit("attest-apple", "github.ref ==", "!inputs.skip_release && github.ref =="),
             "publishing with skip_release": edit("create-release", "!inputs.skip_release && ", ""),
             "publishing after a skipped job": edit("create-release", "!inputs", "!cancelled() && !inputs"),
             "no result check": edit("require-signing", "github.ref ==", "github.ref !="),

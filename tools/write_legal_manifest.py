@@ -592,7 +592,7 @@ def build_manifest(archive: Path, graph: BuildGraph, cell: dict[str, object],
         try:
             archive_licenses.complete(
                 {"zip_members": zip_members, "static_archives": static_archives,
-                 "licenses": graph.licenses, "toolchain_inputs": graph.toolchain_inputs},
+                 "files": graph.files, "licenses": graph.licenses, "toolchain_inputs": graph.toolchain_inputs},
                 {"source": graph.source_root, "builder": graph.builder_root,
                  **{"toolchain": root for root in graph.toolchain_roots[:1]}})
         except ValueError as error:

@@ -7,10 +7,10 @@
 
 ``pack`` takes an exhaustive manifest of the archive without license files,
 reads each license it names from the build's own checkouts, the files those
-texts refer to and the licenses of the WebGPU and Emscripten headers that were
-compiled in, and appends them with an index.  Adding files changes the archive,
-so the manifest a release publishes is written afterwards.  ``check`` without
-``--manifest`` proves only that the archive agrees with its own index.
+texts refer to and the licenses of headers that carry their own terms, and
+appends them with an index.  Adding files changes the archive, so the manifest
+a release publishes is written afterwards.  ``check`` without ``--manifest``
+proves only that the archive agrees with its own index.
 """
 from __future__ import annotations
 
@@ -28,13 +28,22 @@ from pathlib import Path, PurePosixPath
 LICENSE_DIR = "build/wasm-graphite-webgpu/licenses/"
 INDEX = LICENSE_DIR + "index.json"
 INDEX_SCHEMA = "skia-builder.license-index.v1"
-# Headers compiled from the emsdk and its WebGPU port, which the manifest gives no license.
-DAWN_HEADERS = "emdawnwebgpu_pkg"
+# No license file near these headers holds their terms, so the archive always needs these too.
 DAWN_LICENSE = "source:third_party/externals/dawn/LICENSE"
 EMSCRIPTEN_LICENSE = "toolchain:emscripten/LICENSE"
-# The comment that opens the compiled webgpu.h; no license file in the port holds it.
-WEBGPU_NOTICE = "toolchain:webgpu-headers/NOTICE"
-HEADER_LICENSES = (DAWN_LICENSE, EMSCRIPTEN_LICENSE, WEBGPU_NOTICE)
+APACHE_LICENSE = "headers:apache-2.0/LICENSE"
+APACHE_SOURCE = "source:third_party/externals/wuffs/LICENSE"
+APACHE_SPDX_RE = re.compile(rb"SPDX-License-Identifier:[ \t]*Apache-2\.0[ \t]*(?:\*/)?\r?$", re.MULTILINE)
+# Texts copied from the comments of the files themselves:
+# id -> (copyright line that marks a file, words of the full terms, words that only name the license)
+COMMENT_LICENSES = {
+    "headers:webgpu/NOTICE": (rb'Copyright[^\n]*"WebGPU native" developers', b"Redistribution and use", None),
+    "headers:unicode/NOTICE": (rb"Copyright[^\n]*Unicode, Inc", b"Permission is hereby granted", None),
+    "headers:khronos/NOTICE": (rb"Copyright[^\n]*(?:Khronos Group|Valve Corporation|LunarG)",
+                               b"Permission is hereby granted", b"License: MIT"),
+}
+COMMENT_RE = re.compile(rb"/\*.*?\*/|(?:[ \t]*//[^\n]*\n)+", re.DOTALL)
+HEADER_LICENSES = (DAWN_LICENSE, EMSCRIPTEN_LICENSE, APACHE_LICENSE, *COMMENT_LICENSES)
 
 # A license refers to a file by a backticked relative path or a Markdown link
 # without a URL scheme.  Every such name must resolve.  Plain prose is not read.
@@ -84,61 +93,89 @@ def covering(manifest: dict) -> dict[str, set[str]]:
     return covers
 
 
-def webgpu_header(manifest: dict) -> str:
-    """The compiled webgpu.h.  This archive always has one, so a renamed port fails here."""
-    found = [path for path in manifest.get("toolchain_inputs") or {}
-             if DAWN_HEADERS in PurePosixPath(path).parts and path.endswith("/webgpu/webgpu.h")]
-    if len(found) != 1:
-        raise ValueError(f"expected one compiled webgpu/webgpu.h under {DAWN_HEADERS}, found {len(found)}")
-    return found[0]
+def input_files(manifest: dict, roots: dict[str, Path]) -> dict[str, bytes]:
+    """Every compiled or shipped file by manifest id, as the build read it."""
+    found = {}
+    recorded = {file_id: row["sha256"] for file_id, row in manifest["files"].items()}
+    for file_id, digest in {**recorded, **manifest["toolchain_inputs"]}.items():
+        label, _, rel = file_id.partition(":")
+        if file_id in recorded and label not in roots:
+            raise ValueError(f"no checkout to read {file_id} from")
+        path = roots[label] / rel if file_id in recorded else Path(file_id)
+        if file_id not in recorded and not path.is_relative_to(roots["toolchain"].resolve()):
+            raise ValueError(f"{file_id} was not compiled from {roots['toolchain']}")
+        found[file_id] = path.read_bytes() if path.is_file() else b""
+        if hashlib.sha256(found[file_id]).hexdigest() != digest:
+            raise ValueError(f"{file_id} is not the file the manifest records")
+    return found
 
 
-def webgpu_notice(manifest: dict, emscripten: Path) -> bytes:
-    """The opening comment of the compiled webgpu.h, unchanged."""
-    header = webgpu_header(manifest)
-    if not Path(header).is_relative_to(emscripten.resolve()):
-        raise ValueError(f"{header} was not compiled from {emscripten}")
-    data = Path(header).read_bytes() if Path(header).is_file() else b""
-    if hashlib.sha256(data).hexdigest() != manifest["toolchain_inputs"][header]:
-        raise ValueError(f"{header} is not the file that was compiled")
-    notice = re.match(rb"(?://[^\n]*\n)*", data)[0]
-    if (b"Copyright" not in notice or b"Redistribution" not in notice
-            or b"copyright" in data[len(notice):].lower()):
-        raise ValueError(f"{header} does not open with its whole license notice")
-    return notice
+def header_texts(inputs: dict[str, bytes]) -> tuple[dict[str, bytes], dict[str, str]]:
+    """The texts in ``COMMENT_LICENSES``, and which header license each marked file needs."""
+    needs = {file_id: APACHE_LICENSE for file_id, data in inputs.items() if APACHE_SPDX_RE.search(data)}
+    texts = {}
+    for license_id, (marker, terms, name) in COMMENT_LICENSES.items():
+        full, naming = set(), set()
+        for file_id, data in inputs.items():
+            if file_id in needs or not re.search(marker, data):
+                continue
+            comments = [text for text in COMMENT_RE.findall(data) if re.search(marker, text)]
+            if not comments or any(terms not in text and not (name and name in text) for text in comments):
+                raise ValueError(f"{file_id} does not state the terms that {license_id} needs")
+            full.update(text for text in comments if terms in text)
+            naming.update(text for text in comments if terms not in text)
+            needs[file_id] = license_id
+        if len(full) != 1:
+            raise ValueError(f"expected one text for {license_id} in the compiled files, found {len(full)}")
+        texts[license_id] = b"\n".join(text.rstrip(b"\n") + b"\n" for text in [*full, *sorted(naming)])
+    if APACHE_LICENSE not in needs.values():
+        raise ValueError(f"no compiled or shipped file needs {APACHE_LICENSE}")
+    return texts, needs
 
 
-def read_license(license_id: str, manifest: dict, roots: dict[str, Path], within: str) -> bytes | None:
-    """The text's bytes, or None when it is not a file inside ``within`` of its checkout."""
+def read_license(license_id: str, roots: dict[str, Path], within: str) -> bytes | None:
+    """The file's bytes, or None when it is not a file inside ``within`` of its checkout."""
     label, _, rel = license_id.partition(":")
     if label not in roots:
         raise ValueError(f"no checkout to read license {license_id} from")
-    if license_id == WEBGPU_NOTICE:
-        return webgpu_notice(manifest, roots[label] / "emscripten")
     path = roots[label] / rel
     if not path.is_file() or not path.resolve().is_relative_to((roots[label] / within).resolve()):
         return None
     return path.read_bytes()
 
 
-def complete(manifest: dict, roots: dict[str, Path]) -> None:
-    """Add the header licenses and the referred files, which no source file's ancestry names."""
-    def add(license_id: str, within: str, missing: str) -> None:
-        data = read_license(license_id, manifest, roots, within)
+def complete(manifest: dict, roots: dict[str, Path]) -> dict[str, bytes]:
+    """Add the header licenses and the referred files; return the texts copied from comments."""
+    def add(license_id: str, data: bytes | None, missing: str) -> None:
         if data is None:
             raise ValueError(missing)
         manifest["licenses"].setdefault(license_id, {"sha256": hashlib.sha256(data).hexdigest(),
                                                      "text": data.decode("utf-8", errors="replace")})
 
+    texts, needs = header_texts(input_files(manifest, roots))
+    apache = read_license(APACHE_SOURCE, roots, ".") or b""
+    if b"Version 2.0, January 2004" not in apache or b"END OF TERMS AND CONDITIONS" not in apache:
+        raise ValueError(f"{APACHE_SOURCE} is not the full Apache 2.0 text")
+    texts[APACHE_LICENSE] = apache
     for license_id in HEADER_LICENSES:
-        add(license_id, posixpath.dirname(license_id.partition(":")[2]),
+        within = posixpath.dirname(license_id.partition(":")[2])
+        add(license_id, texts.get(license_id) or read_license(license_id, roots, within),
             f"license {license_id} of the compiled headers is not in its checkout")
-    for row in manifest["static_archives"].values():
-        row["licenses"] = sorted({*row["licenses"], *HEADER_LICENSES})
+    # A shipped file counts as compiled too when the library already has all its other licenses.
+    for library in manifest["static_archives"].values():
+        compiled = {needs[file_id] for file_id in needs if file_id not in manifest["files"]
+                    or set(manifest["files"][file_id]["licenses"]) <= set(library["licenses"])}
+        library["licenses"] = sorted({*library["licenses"], DAWN_LICENSE, EMSCRIPTEN_LICENSE, *compiled})
+    rows = [(row, row.get("origin")) for row in manifest["zip_members"]]
+    for row, file_id in rows + [(row, file_id) for file_id, row in manifest["files"].items()]:
+        if file_id in needs:
+            row["licenses"] = sorted({*row["licenses"], needs[file_id]})
     for license_id in sorted(covering(manifest)):
         within = posixpath.dirname(license_id.partition(":")[2])
         for ref in references(license_id, manifest["licenses"][license_id]["text"]):
-            add(ref, within, f"license {license_id} refers to {ref}, which is not a file in its checkout")
+            add(ref, read_license(ref, roots, within),
+                f"license {license_id} refers to {ref}, which is not a file in its checkout")
+    return texts
 
 
 def build_index(manifest: dict) -> dict:
@@ -175,11 +212,11 @@ def pack(archive: Path, manifest: dict, roots: dict[str, Path]) -> int:
     if manifest.get("exhaustive") is not True or manifest["archive"]["sha256"] != file_sha256(archive):
         raise ValueError("packing needs an exhaustive manifest of this exact archive")
     manifest = copy.deepcopy(manifest)
-    complete(manifest, roots)
+    texts = complete(manifest, roots)
     index = build_index(manifest)
     entries = {}
     for row in index["licenses"]:
-        data = read_license(row["id"], manifest, roots, ".")
+        data = texts.get(row["id"]) or read_license(row["id"], roots, ".")
         if data is None or hashlib.sha256(data).hexdigest() != row["sha256"]:
             raise ValueError(f"license {row['id']} in the checkout differs from the manifest")
         entries[member_path(row["id"])] = data
@@ -250,7 +287,6 @@ def check(archive: Path, manifest: dict | None = None) -> list[str]:
     if recorded.get("sha256") != file_sha256(archive) or recorded.get("name") != archive.name:
         problems.append("the manifest does not belong to this archive")
     try:
-        webgpu_header(manifest)
         expected = build_index(manifest)
     except (KeyError, TypeError, ValueError) as error:
         return problems + [f"the manifest cannot be indexed: {error!r}"]

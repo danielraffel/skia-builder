@@ -286,6 +286,30 @@ requires a new builder commit, dispatch the same milestone from the updated main
 with a `release_reason`. To investigate one platform in isolation, use its
 selector with `skip_release=true`.
 
+### Graphite WebGPU settings in the browser
+
+The `graphite-webgpu` Wasm archive adds two fields to `skgpu::graphite::DawnBackendContext`. Both have to be set before `MakeDawn()`, and neither switches on anything the device or browser does not support.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `fEnableStorageBuffers` | `false` | Read draw data from storage buffers instead of uniform buffers |
+| `fDisableImmediates` | `false` | Pass per-pass constants in a uniform buffer instead of WebGPU immediates |
+
+```cpp
+skgpu::graphite::DawnBackendContext backend{instance, device, device.GetQueue()};
+backend.fEnableStorageBuffers = true;  // where you have measured that it helps
+backend.fDisableImmediates = true;     // to turn immediates off
+```
+
+Neither setting has been tested on Android. Skia cannot tell which operating system it runs on, so an application that wants the untouched path there has to leave storage buffers off and turn immediates off itself:
+
+```cpp
+const bool android = EM_ASM_INT({
+    return navigator.userAgentData?.platform === "Android" || /Android/.test(navigator.userAgent);
+});
+backend.fDisableImmediates = android;
+```
+
 ### Automatic Skia Updates
 
 The `Watch Skia` workflow (`.github/workflows/watch-skia.yml`) runs once per day and checks `google/skia` for the latest `chrome/m*` branch. For an unpublished milestone with no existing build attempt, it dispatches `build-skia.yml` with `platforms=all` and `skip_release=false`.

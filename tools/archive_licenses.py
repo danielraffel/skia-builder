@@ -43,7 +43,8 @@ APACHE_SPDX_RE = re.compile(rb"SPDX-License-Identifier:[ \t]*Apache-2\.0[ \t]*(?
 # id -> (copyright line that marks a file, words of the full terms, words that only name the license)
 COMMENT_LICENSES = {
     "headers:webgpu/NOTICE": (rb'Copyright[^\n]*"WebGPU native" developers', b"Redistribution and use", None),
-    "headers:unicode/NOTICE": (rb"Copyright[^\n]*Unicode, Inc", b"Permission is hereby granted", None),
+    # ICU's own files say "Unicode, Inc. and others" and have ICU's LICENSE beside them.
+    "headers:unicode/NOTICE": (rb"Copyright[^\n]*Unicode, Inc(?!\. and others)", b"Permission is hereby granted", None),
     "headers:khronos/NOTICE": (rb"Copyright[^\n]*(?:Khronos Group|Valve Corporation|LunarG)",
                                b"Permission is hereby granted", b"License: MIT"),
 }
@@ -58,6 +59,13 @@ COPYRIGHT_RE = re.compile(r"copyright\s*(?:\(c\)|©|\(?(?:19|20)\d\d|the\s.*\bau
 # A comment that adds a grant of its own is copied whole, not only its copyright line.
 OWN_GRANT = b"patent license"
 SPDX_RE = re.compile(rb"SPDX-License-Identifier:[ \t]*([\w.() +-]*[\w)+])")
+# The only license names a file may state, and how each is met.
+KNOWN_SPDX = {
+    "Apache-2.0": "packed",
+    "Apache-2.0 WITH LLVM-exception": "the exception frees object code from the notice terms",
+}
+# Holders of toolchain headers that state no license name -> the packed text for them.
+TOOLCHAIN_HOLDERS = {"The Dawn & Tint Authors": DAWN_LICENSE, "The Emscripten Authors": EMSCRIPTEN_LICENSE}
 # Lines that match COPYRIGHT_RE but are not notices for the file: words of the line -> reason.
 NOT_NOTICES = {
     "How to Optimize for the Pentium Processors": "libjpeg-turbo cites a book",
@@ -148,7 +156,7 @@ def file_notices(data: bytes) -> dict[str, str]:
     return found
 
 
-def governing(file_id: str, data: bytes, manifest: dict, needs: dict[str, str], roots: dict[str, Path]) -> str:
+def governing(file_id: str, data: bytes, manifest: dict, needs: dict[str, str]) -> str:
     """What a file's notice is listed under: packed texts, or the license name the file states."""
     if file_id in needs:
         return member_path(needs[file_id])[len(LICENSE_DIR):]
@@ -157,9 +165,11 @@ def governing(file_id: str, data: bytes, manifest: dict, needs: dict[str, str], 
     stated = SPDX_RE.search(data)
     if stated:
         return f"{stated[1].decode()}, as the file states"
-    ports = roots["toolchain"].resolve() / "emscripten/cache/ports"
-    license_id = DAWN_LICENSE if Path(file_id).is_relative_to(ports) else EMSCRIPTEN_LICENSE
-    return member_path(license_id)[len(LICENSE_DIR):]
+    named = {next((text for holder, text in TOOLCHAIN_HOLDERS.items() if holder in line), "")
+             for line in copyright_lines(data)}
+    if len(named) != 1 or "" in named:
+        raise ValueError(f"{file_id} has a copyright notice but no license this tool knows")
+    return member_path(named.pop())[len(LICENSE_DIR):]
 
 
 def notices(inputs: dict[str, bytes], manifest: dict, needs: dict[str, str], roots: dict[str, Path]) -> bytes:
@@ -169,8 +179,11 @@ def notices(inputs: dict[str, bytes], manifest: dict, needs: dict[str, str], roo
         example = file_id
         if file_id not in manifest["files"]:
             example = f"toolchain:{Path(file_id).relative_to(roots['toolchain'].resolve()).as_posix()}"
-        license_name = governing(file_id, data, manifest, needs, roots)
-        for same, text in file_notices(data).items():
+        for name in {stated.decode() for stated in SPDX_RE.findall(data)} - set(KNOWN_SPDX):
+            raise ValueError(f"{file_id} states the license {name}, which this tool does not know")
+        own = file_notices(data)
+        license_name = governing(file_id, data, manifest, needs) if own else ""
+        for same, text in own.items():
             found.setdefault((license_name, same), (text, example))
     entries = [f"{text}\n    License: {license_name}\n    Example: {example}\n"
                for (license_name, _), (text, example) in sorted(found.items())]

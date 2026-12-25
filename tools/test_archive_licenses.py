@@ -177,6 +177,35 @@ class ArchiveLicenseTest(unittest.TestCase):
             for license_id, text in texts.items():
                 self.assertEqual(bundle.read(licenses.member_path(license_id)), text)
 
+    def test_a_compiled_header_under_unknown_terms_fails(self):
+        table = self.sdk / "b_table.h"
+        for text, message in (
+                (b"// Copyright (c) 2020 Acme Corp.\n// Redistribution must reproduce this notice.\n",
+                 "b_table.h has a copyright notice but no license this tool knows"),
+                (b"// SPDX-License-Identifier: GPL-3.0-only\n", "b_table.h states the license GPL-3.0-only"),
+                (b"/* SPDX-License-Identifier: Apache-2.0 OR MIT */\n", "states the license Apache-2.0 OR MIT")):
+            with self.subTest(text=text):
+                draft = self.manifest()
+                table.write_bytes(text)
+                draft["toolchain_inputs"][str(table)] = hashlib.sha256(text).hexdigest()
+                with self.assertRaisesRegex(ValueError, message):
+                    licenses.pack(self.archive, draft, self.roots)
+                table.write_bytes(UNICODE_TEXT + b"\nint b;\n")
+
+    def test_known_headers_without_their_own_text_pass(self):
+        table = self.sdk / "b_table.h"
+        for text in (b"// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n",
+                     b"// Copyright 2017 The Dawn & Tint Authors\n", b"// Copyright 2017 The Emscripten Authors.\n",
+                     b"// Copyright (C) 2016 and later: Unicode, Inc. and others.\n// SPDX-License-Identifier: Apache-2.0\n"):
+            with self.subTest(text=text):
+                before = self.archive.read_bytes()
+                draft = self.manifest()
+                table.write_bytes(text)
+                draft["toolchain_inputs"][str(table)] = hashlib.sha256(text).hexdigest()
+                licenses.pack(self.archive, draft, self.roots)
+                self.archive.write_bytes(before)
+                table.write_bytes(UNICODE_TEXT + b"\nint b;\n")
+
     def test_a_generated_file_is_read_from_the_build_directory(self):
         self.packed()
         with zipfile.ZipFile(self.archive) as bundle:

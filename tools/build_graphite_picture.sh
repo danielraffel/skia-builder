@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Links the picture page against an unpacked graphite-webgpu release archive.
+# Needs em++ from the archive's Emscripten version on PATH.
+set -euo pipefail
+[ $# -eq 2 ] || { echo "usage: $0 <unpacked-archive> <out-dir>" >&2; exit 2; }
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+mkdir -p "$2"
+# The port file only exists inside the Skia patch; recover it from there.
+awk '/^\+\+\+ b\/third_party\/dawn\/skia_emdawnwebgpu.py/{f=1;next} /^--- /{f=0} f&&/^\+/{print substr($0,2)}' \
+  "$repo/patches/dawn_graphite_webgpu_emscripten.patch" > "$2/skia_emdawnwebgpu.py"
+libs=()
+while IFS= read -r lib; do libs+=("$lib"); done < <(find "$1/build/wasm-graphite-webgpu" -name '*.a')
+# NDEBUG matches the release library; the default 64 KB stack is small for SkSL.
+em++ -std=c++20 -O2 -DNDEBUG -fno-exceptions -fno-rtti -I"$1/build/include" \
+  -DSK_TRIVIAL_ABI='[[clang::trivial_abi]]' \
+  "$repo/example/main-wasm-graphite-picture.cpp" "${libs[@]}" \
+  --use-port="$2/skia_emdawnwebgpu.py" -sERROR_ON_UNDEFINED_SYMBOLS=1 \
+  -sSTACK_SIZE=1MB -sALLOW_MEMORY_GROWTH=1 -o "$2/graphite-picture.js"
+cp "$repo/example/graphite-picture.html" "$2/"

@@ -1,0 +1,78 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Graphite WebGPU picture</title>
+<body style="margin:0">
+<canvas id="picture" width="256" height="256"></canvas>
+<script>
+// Fixed points: background, solid rectangle, two shader positions, and the
+// mirror images of the rectangles so a flipped picture cannot pass.
+const points = {
+  background: [8, 8],
+  solidRect: [64, 56],
+  shaderNear: [140, 156],
+  shaderFar: [220, 200],
+  mirrorOfSolid: [64, 200],
+  mirrorOfShader: [180, 68],
+};
+const report = { adapter: null, errors: [], samples: null, firstPictureMs: null, failure: null };
+let device = null;
+let done;
+window.pictureResult = new Promise((resolve) => { done = resolve; });
+const publish = (failure) => {
+  report.failure = report.failure || failure || null;
+  done(report);
+};
+
+// Observe the adapter and device the library itself receives.
+if (navigator.gpu) {
+  const requestAdapter = navigator.gpu.requestAdapter.bind(navigator.gpu);
+  navigator.gpu.requestAdapter = async (options) => {
+    const adapter = await requestAdapter(options);
+    if (!adapter) return adapter;
+    const info = adapter.info;
+    report.adapter = {
+      vendor: info.vendor, architecture: info.architecture, device: info.device,
+      description: info.description,
+      isFallbackAdapter: info.isFallbackAdapter ?? adapter.isFallbackAdapter ?? null,
+    };
+    const requestDevice = adapter.requestDevice.bind(adapter);
+    adapter.requestDevice = async (descriptor) => {
+      device = await requestDevice(descriptor);
+      device.addEventListener("uncapturederror", (e) => report.errors.push(e.error.message));
+      device.lost.then((lost) => report.errors.push("device lost: " + lost.message));
+      return device;
+    };
+    return adapter;
+  };
+}
+
+var Module = {
+  drawNothing: new URLSearchParams(location.search).get("draw") === "none",
+  printErr: (text) => report.errors.push(text),
+  onAbort: (what) => publish("abort: " + what),
+  pageFailed: (reason) => publish(reason),
+  pageSubmitted: () => {
+    // Read the canvas before its texture expires at the end of this task.
+    const copy = new OffscreenCanvas(256, 256).getContext("2d");
+    copy.drawImage(document.getElementById("picture"), 0, 0);
+    report.samples = {};
+    for (const [name, [x, y]] of Object.entries(points)) {
+      report.samples[name] = { x, y, rgba: [...copy.getImageData(x, y, 1, 1).data] };
+    }
+    // Validation errors arrive late, so publish after the queue drains.
+    device.queue.onSubmittedWorkDone().then(() => {
+      report.firstPictureMs = performance.now();
+      setTimeout(publish, 100);
+    }, (e) => publish("queue failed: " + e.message));
+  },
+};
+
+if (!navigator.gpu) {
+  publish("WebGPU unavailable");
+} else {
+  const script = document.createElement("script");
+  script.src = "graphite-picture.js";
+  script.onerror = () => publish("graphite-picture.js did not load");
+  document.body.append(script);
+}
+</script>

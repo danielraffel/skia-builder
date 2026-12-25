@@ -71,6 +71,8 @@ class ArchiveLicenseTest(unittest.TestCase):
                    self.src / "sksl/GLSL.h": KHRONOS_TEXT + b"\nint g;\n",
                    self.src / "sksl/spirv.h": SPIRV_TEXT + b"\n",
                    self.src / "third_party/externals/wuffs/LICENSE": APACHE_TEXT}
+        self.generated = self.tmp / "out/gen/table.h"
+        headers[self.generated] = b"// Copyright 2025 Table Authors\nint t;\n"
         for path, data in headers.items():
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
@@ -86,7 +88,7 @@ class ArchiveLicenseTest(unittest.TestCase):
             subprocess.run([*git, "commit", "--allow-empty", "-qm", name], check=True)
             self.commits[name] = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
         self.out = self.tmp / "out"
-        self.out.mkdir()
+        self.out.mkdir(exist_ok=True)
         (self.out / "build.ninja").write_text(
             "rule cc\n  command = cp $in $out && echo '$out: $in $header' > $out.d\n"
             "  depfile = $out.d\n  deps = gcc\n"
@@ -110,7 +112,8 @@ class ArchiveLicenseTest(unittest.TestCase):
             bundle.writestr(LIBRARY, library)
             bundle.writestr("build/wasm-graphite-webgpu/gn_args.txt", "summary\n")
             bundle.writestr(PATCH, PATCH_TEXT)
-        self.roots = {"source": self.src, "builder": self.builder, "toolchain": self.sdk}
+        self.roots = {"source": self.src, "builder": self.builder, "toolchain": self.sdk,
+                      "generated:wasm32": self.out}
 
     def manifest(self):
         graph = legal.BuildGraph(self.src, {"wasm32": self.out}, "ninja", builder_root=self.builder,
@@ -173,6 +176,40 @@ class ArchiveLicenseTest(unittest.TestCase):
             self.assertEqual(bundle.read(ZLIB), ZLIB_TEXT)
             for license_id, text in texts.items():
                 self.assertEqual(bundle.read(licenses.member_path(license_id)), text)
+
+    def test_a_generated_file_is_read_from_the_build_directory(self):
+        self.packed()
+        with zipfile.ZipFile(self.archive) as bundle:
+            self.assertIn(b"Copyright 2025 Table Authors\n    License: source/LICENSE\n"
+                          b"    Example: generated:wasm32:gen/table.h\n", bundle.read(NOTICES))
+
+    def test_a_generated_file_without_its_build_directory_fails(self):
+        del self.roots["generated:wasm32"]
+        with self.assertRaisesRegex(ValueError, "no checkout to read generated:wasm32:gen/table.h"):
+            licenses.pack(self.archive, self.manifest(), self.roots)
+
+    def test_a_renamed_webgpu_port_warns_and_keeps_its_texts(self):
+        def output(manifest):
+            with contextlib.redirect_stderr(io.StringIO()) as errors:
+                licenses.pack(self.archive, manifest, self.roots)
+            return errors.getvalue()
+        before = self.archive.read_bytes()
+        self.assertEqual(output(self.manifest()), "")
+        self.archive.write_bytes(before)
+        ports = self.sdk / "emscripten/cache/ports"
+        (ports / "emdawnwebgpu_pkg").rename(ports / "new_port")
+        manifest = self.manifest()
+        header = ports / "new_port/webgpu/webgpu.h"
+        manifest["toolchain_inputs"] = {str(header) if "emdawnwebgpu_pkg" in name else name: digest
+                                        for name, digest in manifest["toolchain_inputs"].items()}
+        manifest["toolchain_inputs"][str(header)] = hashlib.sha256(header.read_bytes()).hexdigest()
+        manifest["exhaustive"] = True
+        warning = output(manifest)
+        self.assertIn("::warning::the WebGPU headers moved: expected a folder named emdawnwebgpu_pkg", warning)
+        self.assertIn("new_port/webgpu/webgpu.h", warning)
+        with zipfile.ZipFile(self.archive) as bundle:
+            self.assertEqual(bundle.read(licenses.member_path("headers:webgpu/NOTICE")), NOTICE_TEXT)
+            self.assertIn(licenses.member_path(licenses.DAWN_LICENSE), bundle.namelist())
 
     def test_manifest_of_an_archive_without_license_files_gains_nothing(self):
         self.assertEqual(sorted(self.manifest()["licenses"]), [
@@ -427,7 +464,8 @@ class WorkflowTest(unittest.TestCase):
         self.assertLess(check, names.index("Upload artifact"))
         self.assertIn("matrix.variant == 'graphite-webgpu'", steps[check]["if"])
         self.assertIn("archive_licenses.py check", steps[check]["run"])
-        self.assertIn("--source-root build/src/skia \\\n  --toolchain-root", steps[check]["run"])
+        for option in ("--source-root", "--out-dir", "--toolchain-root"):
+            self.assertIn(option, steps[check]["run"])
 
     def test_release_checks_the_archive_before_publishing(self):
         jobs = yaml.safe_load((REPO / ".github/workflows/build-skia.yml").read_text())["jobs"]

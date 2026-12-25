@@ -6,6 +6,8 @@
     archive_licenses.py check <zip> [--manifest <manifest> \\
         [--source-root <skia> --toolchain-root <emsdk>/upstream]]
 
+Both take ``--out-dir ARCH=<ninja dir>`` when the build compiles files it generates.
+
 ``pack`` takes an exhaustive manifest of the archive without license files,
 reads each license it names from the build's own checkouts, the files those
 texts refer to and the licenses of headers that carry their own terms, and
@@ -47,6 +49,8 @@ COMMENT_LICENSES = {
 }
 COMMENT_RE = re.compile(rb"/\*.*?\*/|(?:[ \t]*//[^\n]*\n)+", re.DOTALL)
 HEADER_LICENSES = (DAWN_LICENSE, EMSCRIPTEN_LICENSE, APACHE_LICENSE, *COMMENT_LICENSES)
+# The folder webgpu.h came from when this was written. Another one is reported, not refused.
+WEBGPU_PORT = "emdawnwebgpu_pkg"
 NOTICES = "files:NOTICES"
 REQUIRED = (*HEADER_LICENSES, NOTICES)
 COPYRIGHT_RE = re.compile(r"copyright\s*(?:\(c\)|©|\(?(?:19|20)\d\d|the\s.*\bauthors)|(?:\(c\)|©)\s*(?:19|20)\d\d",
@@ -189,7 +193,7 @@ def input_files(manifest: dict, roots: dict[str, Path]) -> dict[str, bytes]:
     found = {}
     recorded = {file_id: row["sha256"] for file_id, row in manifest["files"].items()}
     for file_id, digest in {**recorded, **manifest["toolchain_inputs"]}.items():
-        label, _, rel = file_id.partition(":")
+        label, _, rel = file_id.rpartition(":")  # generated files are generated:<arch>:<path>
         if file_id in recorded and label not in roots:
             raise ValueError(f"no checkout to read {file_id} from")
         path = roots[label] / rel if file_id in recorded else Path(file_id)
@@ -224,6 +228,12 @@ def header_texts(inputs: dict[str, bytes]) -> tuple[dict[str, bytes], dict[str, 
     return texts, needs
 
 
+def renamed_ports(needs: dict[str, str]) -> list[str]:
+    """Where the marked WebGPU headers were found, if not in the folder known by name."""
+    return sorted(file_id for file_id, license_id in needs.items()
+                  if license_id == "headers:webgpu/NOTICE" and WEBGPU_PORT not in PurePosixPath(file_id).parts)
+
+
 def read_license(license_id: str, roots: dict[str, Path], within: str) -> bytes | None:
     """The file's bytes, or None when it is not a file inside ``within`` of its checkout."""
     label, _, rel = license_id.partition(":")
@@ -245,6 +255,9 @@ def complete(manifest: dict, roots: dict[str, Path]) -> dict[str, bytes]:
 
     inputs = input_files(manifest, roots)
     texts, needs = header_texts(inputs)
+    for path in renamed_ports(needs):
+        print(f"::warning::the WebGPU headers moved: expected a folder named {WEBGPU_PORT}, found {path}. "
+              "Check that their licenses are still the packed ones.", file=sys.stderr)
     texts[NOTICES] = notices(inputs, manifest, needs, roots)
     apache = read_license(APACHE_SOURCE, roots, ".") or b""
     if b"Version 2.0, January 2004" not in apache or b"END OF TERMS AND CONDITIONS" not in apache:
@@ -408,6 +421,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--source-root", type=Path, help="Skia checkout")
     parser.add_argument("--toolchain-root", type=Path, help="the active emsdk's upstream directory")
+    parser.add_argument("--out-dir", action="append", default=[], metavar="ARCH=PATH",
+                        help="ninja directory, for files the build generates")
     parser.add_argument("--builder-root", type=Path, default=Path(__file__).resolve().parents[1])
     args = parser.parse_args(argv)
     try:
@@ -417,6 +432,8 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--manifest, --source-root and --toolchain-root go together, and pack needs them")
         roots = {"source": args.source_root, "builder": args.builder_root,
                  "toolchain": args.toolchain_root} if all(given) else None
+        for arch, _, path in (value.partition("=") for value in args.out_dir if roots):
+            roots[f"generated:{arch}"] = Path(path)
         if args.command == "pack":
             count = pack(args.archive, manifest, roots)
             print(f"archive-licenses: added {count} license files to {args.archive}")

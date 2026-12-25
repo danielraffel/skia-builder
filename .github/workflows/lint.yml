@@ -30,6 +30,8 @@ on:
       - 'patches/dawn_graphite_webgpu_emscripten.patch'
       - 'patches/graphite_wasm_storage_and_immediates.patch'
       - 'tools/test_graphite_wasm_storage_and_immediates.py'
+      - 'tools/archive_licenses.py'
+      - 'tools/test_archive_licenses.py'
       - 'build-skia.py'
       - 'tools/skia_release_lock.py'
       - 'tools/test_skia_release_lock.py'
@@ -158,6 +160,8 @@ jobs:
       # Apple archives publish a legal manifest and toolchain receipt beside
       # them. The manifest test builds a small tree with real ninja.
       - run: python3 tools/test_apple_provenance.py
+      # The Graphite WebGPU archive carries the license texts its legal manifest names.
+      - run: python3 tools/test_archive_licenses.py
       - run: python3 tools/test_rebind_workflow.py
       - run: python3 tools/test_prepare_apple_publication.py
       - run: python3 tools/test_attest_subjects.py
@@ -174,4 +178,4 @@ jobs:
       - run: python3 tools/test_release_path_gate.py
       # zizmor reports only: no step may be able to fail the job.
       - run: python3 tools/test_zizmor_report_only.py
-      - run: python3 -m py_compile build-skia.py patches/apply_dawn_windows_arm64_vector_stl.py tools/skia_release_lock.py tools/matched_v8_link.py tools/release_asset_guard.py tools/check_windows_archive.py tools/check_linux_archive.py tools/write_windows_toolchain_provenance.py tools/apple_archive.py tools/write_legal_manifest.py tools/write_apple_toolchain_receipt.py tools/compare_archive_members.py tools/rebind_provenance.py tools/check_rebuild_run.py tools/write_linux_toolchain_receipt.py tools/stage_windows_receipt.py tools/archive_cell.py tools/check_attestation_bundle.py
+      - run: python3 -m py_compile build-skia.py patches/apply_dawn_windows_arm64_vector_stl.py tools/skia_release_lock.py tools/matched_v8_link.py tools/release_asset_guard.py tools/check_windows_archive.py tools/check_linux_archive.py tools/write_windows_toolchain_provenance.py tools/apple_archive.py tools/write_legal_manifest.py tools/archive_licenses.py tools/write_apple_toolchain_receipt.py tools/compare_archive_members.py tools/rebind_provenance.py tools/check_rebuild_run.py tools/write_linux_toolchain_receipt.py tools/stage_windows_receipt.py tools/archive_cell.py tools/check_attestation_bundle.py

@@ -2,10 +2,10 @@
 """Write, and check, the content-addressed legal manifest for one build cell.
 
 A Skia archive ships compiled code from Skia, Dawn and every third-party
-library Skia's DEPS pulls in, but carries no license or notice file.  A
-consumer that redistributes the archive's object code cannot tell from the
-archive which licenses it inherited.  This manifest answers that from the
-build itself, without changing the archive:
+library Skia's DEPS pulls in.  A consumer that redistributes the archive's
+object code needs to know which licenses it inherited.  This manifest answers
+that from the build itself, without changing the archive (the Graphite WebGPU
+cell also copies the named texts into its zip, see archive_licenses.py):
 
     zip member -> static-archive slice -> object member
                -> the object file ninja wrote (matched by content digest)
@@ -57,6 +57,7 @@ from typing import Callable
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import apple_archive  # noqa: E402
 import archive_cell  # noqa: E402
+import archive_licenses  # noqa: E402
 
 SCHEMA = "skia-builder.legal-manifest.v1"
 LICENSE_RESOLUTION = "nearest-ancestor-license-file"
@@ -67,7 +68,7 @@ CONTENT_ADDRESSED_RE = re.compile(r"\.legal-manifest\.sha256-([0-9a-f]{64})\.jso
 OBJECT_SUFFIXES = (".o", ".obj")
 SKIP_DIRS = {".git", ".cipd", "__pycache__"}
 # Files this repository's build writes into the package; they are governed by
-# the builder's own license, not by any source file.
+# the builder's own license, and a patch also by those of the files it changes.
 BUILDER_METADATA = {
     "gn_args.txt",
     "msvc-toolchain.json",
@@ -313,6 +314,19 @@ class BuildGraph:
                 return [license_id]
         return []
 
+    def patched_licenses(self, member: str, patch: bytes) -> set[str]:
+        """License ids of the source files a packaged patch changes."""
+        found: set[str] = set()
+        paths = re.findall(r"^--- a/(\S+)", patch.decode("utf-8", errors="replace"), re.MULTILINE)
+        for path in paths:
+            licenses = self.license_for((self.source_root / path).parent)
+            found.update(licenses)
+            if not licenses:
+                self.gaps.append({"kind": "patched-file-without-license", "path": f"{member}: {path}"})
+        if not paths:
+            self.gaps.append({"kind": "patch-without-files", "path": member})
+        return found
+
     def repository_for(self, path: Path) -> str:
         directory = path.parent
         while True:
@@ -510,7 +524,7 @@ class BuildGraph:
 # ------------------------------------------------------------- manifest ----
 
 DEPS_CHECKOUTS = {"skia": ".", "dawn": "third_party/externals/dawn"}
-ZIP_MEMBER_KINDS = {"static-archive", "builder-metadata", "packaged-file"}
+ZIP_MEMBER_KINDS = {"static-archive", "builder-metadata", "packaged-file", "license-text"}
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
@@ -540,6 +554,7 @@ def build_manifest(archive: Path, graph: BuildGraph, cell: dict[str, object],
     revisions = source_revisions(graph, expected_revisions or {})
     zip_members: list[dict[str, object]] = []
     static_archives: dict[str, object] = {}
+    license_rows: list[dict[str, object]] = []
     with zipfile.ZipFile(archive) as handle:
         for info in sorted(handle.infolist(), key=lambda item: item.filename):
             if info.is_dir():
@@ -547,13 +562,21 @@ def build_manifest(archive: Path, graph: BuildGraph, cell: dict[str, object],
             data = handle.read(info)
             row: dict[str, object] = {"name": info.filename, "sha256": apple_archive.sha256_bytes(data),
                                       "size": len(data)}
-            if data.startswith(apple_archive.AR_MAGIC) or apple_archive.slices(data)[0].data.startswith(
+            if info.filename == archive_licenses.INDEX:
+                row["kind"] = "builder-metadata"
+                row["licenses"] = graph.builder_license()
+            elif info.filename.startswith(archive_licenses.LICENSE_DIR):
+                row["kind"] = "license-text"
+                license_rows.append(row)
+            elif data.startswith(apple_archive.AR_MAGIC) or apple_archive.slices(data)[0].data.startswith(
                     apple_archive.AR_MAGIC):
                 row["kind"] = "static-archive"
                 static_archives[info.filename] = describe_static_archive(info.filename, data, graph)
             elif PurePosixPath(info.filename).name in BUILDER_METADATA:
                 row["kind"] = "builder-metadata"
                 row["licenses"] = graph.builder_license()
+                if info.filename.endswith(".patch"):
+                    row["licenses"] = sorted({*row["licenses"], *graph.patched_licenses(info.filename, data)})
             else:
                 row["kind"] = "packaged-file"
                 file_id = graph.locate_packaged_file(info.filename, data)
@@ -564,6 +587,24 @@ def build_manifest(archive: Path, graph: BuildGraph, cell: dict[str, object],
                 else:
                     row["licenses"] = graph.files[file_id]["licenses"]
             zip_members.append(row)
+
+    # Resolved last: a license id exists only once something it governs was read.
+    if license_rows:
+        try:
+            archive_licenses.complete(
+                {"zip_members": zip_members, "static_archives": static_archives,
+                 "files": graph.files, "licenses": graph.licenses, "toolchain_inputs": graph.toolchain_inputs},
+                {"source": graph.source_root, "builder": graph.builder_root,
+                 **{f"generated:{arch}": path for arch, path in graph.out_dirs.items()},
+                 **{"toolchain": root for root in graph.toolchain_roots[:1]}})
+        except ValueError as error:
+            graph.gaps.append({"kind": "license-reference-unresolved", "path": str(error)})
+    for row in license_rows:
+        license_id = archive_licenses.license_id_for(str(row["name"]))
+        known = graph.licenses.get(license_id, {}).get("sha256") == row["sha256"]
+        row["licenses"] = [license_id] if known else []
+        if not known:
+            graph.gaps.append({"kind": "license-text-unmatched", "path": str(row["name"])})
 
     libraries = sorted({PurePosixPath(name).name for name in static_archives})
     gaps = sorted({json.dumps(gap, sort_keys=True) for gap in graph.gaps})
@@ -678,6 +719,8 @@ def validate_manifest(manifest: dict, archive: Path | None = None) -> list[str]:
             for license_id in row.get("licenses") or []:
                 if license_id not in licenses:
                     problems.append(f"zip member {where} names unknown license {license_id}")
+                elif kind == "license-text" and licenses[license_id].get("sha256") != row.get("sha256"):
+                    problems.append(f"zip member {where} differs from license {license_id}")
             if kind == "packaged-file" and row.get("origin") not in files:
                 problems.append(f"zip member {where} has no known origin ({row.get('origin')!r})")
     revisions = manifest.get("source_revisions") or {}

@@ -271,21 +271,24 @@ class SigningGate(unittest.TestCase):
                 self.assertEqual(run.returncode == 1, "::error::" in run.stdout)
                 return run.returncode == 99
 
-            empty = [({**inputs, "platforms": ""}, ref) for inputs, ref in dispatches() if inputs["platforms"] == "all"]
+            empty = [({**inputs, "platforms": blank}, ref) for inputs, ref in dispatches()
+                     if inputs["platforms"] == "all" for blank in ("", " ")]
             refused = 0
             for inputs, ref in [*dispatches(), *empty]:
                 results = run_results(self.jobs, inputs, ref)
                 publishes = any(results[name] == "success" for name in publishers(self.jobs))
-                if inputs["skip_release"]:
+                if not inputs["platforms"].strip():
+                    expected = False
+                elif inputs["skip_release"]:
                     expected = True
                 elif ref == MAIN:
                     expected = publishes or inputs["test_mode"]
                 else:
                     expected = inputs["platforms"] != "all" and not inputs["release_tag"]
-                refused += ref == MAIN and not expected
+                refused += ref == MAIN and bool(inputs["platforms"].strip()) and not expected
                 with self.subTest(inputs=inputs, ref=ref):
                     self.assertEqual(accepted(inputs, ref), expected)
-            self.assertEqual(refused, 12)
+            self.assertEqual(refused, 10)
 
     def test_the_separate_xcframework_workflow_cannot_change_a_release(self):
         # It does not sign, so what it makes must not reach a release.

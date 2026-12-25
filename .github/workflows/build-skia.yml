@@ -126,10 +126,14 @@ jobs:
           TEST_MODE: ${{ inputs.test_mode }}
           GH_TOKEN: ${{ github.token }}
           SKIP_RELEASE: ${{ inputs.skip_release }}
-          # Without a default, as in the publish jobs' conditions.
           PLATFORMS: ${{ inputs.platforms }}
         run: |
           set -euo pipefail
+          # The build jobs read an empty value as all, the publish jobs do not.
+          if [ -z "${PLATFORMS//[[:space:]]/}" ]; then
+            echo "::error::platforms is empty; name the platforms to build, or all"
+            exit 1
+          fi
           # Only main may write to a release. The publish jobs also carry this
           # condition; failing here says so before the build instead of
           # silently skipping the publish at the end of it.

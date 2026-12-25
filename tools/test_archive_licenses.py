@@ -31,6 +31,9 @@ UNICODE_TEXT = b"// Copyright (c) 2022 Unicode, Inc.\n// Permission is hereby gr
 KHRONOS_TEXT = b"/*\n** Copyright (c) 2016 The Khronos Group Inc.\n** Permission is hereby granted\n*/"
 SPIRV_TEXT = b"/*\n** Copyright (c) 2024 The Khronos Group Inc.\n** License: MIT\n*/"
 VULKAN_TEXT = b"/*\n** Copyright 2026 Valve Corporation\n** SPDX-License-Identifier: Apache-2.0\n*/\n"
+GRANT_TEXT = (b"/*\n * title.c\n *\n * Copyright 2013 Adobe Systems Incorporated.\n *\n"
+              b" * Each contributor grants a patent license.\n */\n")
+NOTICES = licenses.member_path(licenses.NOTICES)
 APACHE_TEXT = b"Apache License\nVersion 2.0, January 2004\nEND OF TERMS AND CONDITIONS\n"
 VULKAN = "build/include/include/third_party/vulkan/vk.h"
 PATCH = "build/wasm-graphite-webgpu/dawn_graphite_webgpu_emscripten.patch"
@@ -69,6 +72,8 @@ class ArchiveLicenseTest(unittest.TestCase):
                    self.src / "sksl/GLSL.h": KHRONOS_TEXT + b"\nint g;\n",
                    self.src / "sksl/spirv.h": SPIRV_TEXT + b"\n",
                    self.src / "third_party/externals/wuffs/LICENSE": APACHE_TEXT}
+        self.generated = self.tmp / "out/gen/table.h"
+        headers[self.generated] = b"// Copyright 2025 Table Authors\nint t;\n"
         for path, data in headers.items():
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
@@ -76,7 +81,7 @@ class ArchiveLicenseTest(unittest.TestCase):
         (self.sdk / "emscripten/LICENSE").write_text("Emscripten\n")
         (self.src / "include/core.h").write_text("int core(void);\n")
         (self.src / "core.c").write_text("core\n")
-        (zlib / "inflate.c").write_text("inflate\n")
+        (zlib / "inflate.c").write_bytes(GRANT_TEXT + b"inflate\n")
         self.commits = {}
         for name, repo in (("dawn", dawn), ("skia", self.src)):
             git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
@@ -84,7 +89,7 @@ class ArchiveLicenseTest(unittest.TestCase):
             subprocess.run([*git, "commit", "--allow-empty", "-qm", name], check=True)
             self.commits[name] = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
         self.out = self.tmp / "out"
-        self.out.mkdir()
+        self.out.mkdir(exist_ok=True)
         (self.out / "build.ninja").write_text(
             "rule cc\n  command = cp $in $out && echo '$out: $in $header' > $out.d\n"
             "  depfile = $out.d\n  deps = gcc\n"
@@ -108,7 +113,8 @@ class ArchiveLicenseTest(unittest.TestCase):
             bundle.writestr(LIBRARY, library)
             bundle.writestr("build/wasm-graphite-webgpu/gn_args.txt", "summary\n")
             bundle.writestr(PATCH, PATCH_TEXT)
-        self.roots = {"source": self.src, "builder": self.builder, "toolchain": self.sdk}
+        self.roots = {"source": self.src, "builder": self.builder, "toolchain": self.sdk,
+                      "generated:wasm32": self.out}
 
     def manifest(self):
         graph = legal.BuildGraph(self.src, {"wasm32": self.out}, "ninja", builder_root=self.builder,
@@ -148,13 +154,14 @@ class ArchiveLicenseTest(unittest.TestCase):
         self.assertEqual(licenses.check(self.archive), [])
         rows = {row["id"]: row for row in self.index()["licenses"]}
         self.assertCountEqual(rows, ["builder:LICENSE", "source:LICENSE", licenses.DAWN_LICENSE,
-                                        ZLIB_ID, README_ID, FULL_ID, *licenses.HEADER_LICENSES[1:],
+                                        ZLIB_ID, README_ID, FULL_ID, *licenses.REQUIRED[1:],
                                         "source:include/third_party/vulkan/LICENSE"])
         self.assertEqual(rows[ZLIB_ID]["refers_to"], [README_ID, FULL_ID])
         self.assertNotIn("refers_to", rows[FULL_ID])
         for license_id in licenses.HEADER_LICENSES:
             self.assertEqual(rows[license_id]["covers"],
                              [VULKAN if license_id == licenses.APACHE_LICENSE else LIBRARY])
+        self.assertEqual(rows[licenses.NOTICES]["covers"], [VULKAN, LIBRARY])
         texts = {licenses.EMSCRIPTEN_LICENSE: b"Emscripten\n", licenses.APACHE_LICENSE: APACHE_TEXT,
                  "headers:webgpu/NOTICE": NOTICE_TEXT, "headers:unicode/NOTICE": UNICODE_TEXT,
                  "headers:khronos/NOTICE": KHRONOS_TEXT + b"\n\n" + SPIRV_TEXT + b"\n"}
@@ -170,6 +177,117 @@ class ArchiveLicenseTest(unittest.TestCase):
             self.assertEqual(bundle.read(ZLIB), ZLIB_TEXT)
             for license_id, text in texts.items():
                 self.assertEqual(bundle.read(licenses.member_path(license_id)), text)
+
+    def test_a_compiled_header_under_unknown_terms_fails(self):
+        table = self.sdk / "b_table.h"
+        for text, message in (
+                (b"// Copyright (c) 2020 Acme Corp.\n// Redistribution must reproduce this notice.\n",
+                 "b_table.h has a copyright notice but no license this tool knows"),
+                ("// Copyright © 2019 Acme Corp.\n".encode("latin-1"), "b_table.h has a copyright notice"),
+                (b"// Copyright: 2019 Acme Corp.\n", "b_table.h has a copyright notice"),
+                (b"// Copyright Acme Corp. 2019\n", "b_table.h has a copyright notice"),
+                (b"// Copyright Contributors to the Acme project\n", "b_table.h has a copyright notice"),
+                (b"// Copyright - 2019 acme\n", "b_table.h: not a known form of copyright notice"),
+                (b"// SPDX-License-Identifier: GPL-3.0-only\n", "b_table.h states the license GPL-3.0-only"),
+                (b"/* SPDX-License-Identifier: Apache-2.0 OR MIT */\n", "states the license Apache-2.0 OR MIT")):
+            with self.subTest(text=text):
+                draft = self.manifest()
+                table.write_bytes(text)
+                draft["toolchain_inputs"][str(table)] = hashlib.sha256(text).hexdigest()
+                with self.assertRaisesRegex(ValueError, message):
+                    licenses.pack(self.archive, draft, self.roots)
+                table.write_bytes(UNICODE_TEXT + b"\nint b;\n")
+
+    def change_vulkan(self, data):
+        """Ship and record another Vulkan header."""
+        self.vulkan.write_bytes(data)
+        with zipfile.ZipFile(self.archive) as bundle:
+            members = {info.filename: bundle.read(info) for info in bundle.infolist()}
+        members[VULKAN] = data
+        with zipfile.ZipFile(self.archive, "w") as bundle:
+            for name, content in members.items():
+                bundle.writestr(name, content)
+
+    def test_an_apache_header_with_other_terms_needs_both(self):
+        self.change_vulkan(VULKAN_TEXT + UNICODE_TEXT)
+        manifest = self.packed()
+        self.assertEqual(licenses.check(self.archive, manifest, self.roots), [])
+        covers = {row["id"]: row["covers"] for row in self.index()["licenses"]}
+        self.assertIn(VULKAN, covers[licenses.APACHE_LICENSE])
+        self.assertIn(VULKAN, covers["headers:unicode/NOTICE"])
+
+    def test_an_apache_header_with_other_unicode_terms_fails(self):
+        self.change_vulkan(VULKAN_TEXT + b"// Copyright 2026 Unicode, Inc.\n// All rights reserved.\n")
+        with self.assertRaisesRegex(ValueError, "does not state the terms that headers:unicode/NOTICE"):
+            licenses.pack(self.archive, self.manifest(), self.roots)
+
+    def test_a_shipped_header_under_the_llvm_exception_fails(self):
+        self.change_vulkan(b"// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n")
+        # Another file keeps the Apache text in use.
+        (self.sdk / "b_table.h").write_bytes(b"// SPDX-License-Identifier: Apache-2.0\n")
+        with self.assertRaisesRegex(ValueError, "is shipped under Apache-2.0 WITH LLVM-exception"):
+            licenses.pack(self.archive, self.manifest(), self.roots)
+
+    def test_a_latin_1_line_leaves_other_names_alone(self):
+        data = "// Copyright 2019 Björk\n".encode() + "// Copyright © 2020 Émile\n".encode("latin-1")
+        self.assertEqual(licenses.copyright_lines(data), ["Copyright 2019 Björk", "Copyright © 2020 Émile"])
+
+    def test_a_wrapped_patent_grant_is_copied_whole(self):
+        comment = "/*\n * Copyright 2013 Acme\n * grants a Patent\n * License.\n */"
+        self.assertEqual(licenses.file_notices(comment.encode())["Copyright 2013 Acme\n * grants a Patent\n * License.\n */"],
+                         comment)
+
+    def test_libwebp_brings_its_patent_grant(self):
+        webp = "source:third_party/externals/libwebp/"
+        self.assertEqual(licenses.references(webp + "COPYING", "BSD"), [webp + "PATENTS"])
+
+    def test_known_headers_without_their_own_text_pass(self):
+        table = self.sdk / "b_table.h"
+        for text in (b"// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n",
+                     b"// Copyright 2017 The Dawn & Tint Authors\n", b"// Copyright 2017 The Emscripten Authors.\n",
+                     b"// Copyright (C) 2016 and later: Unicode, Inc. and others.\n// SPDX-License-Identifier: Apache-2.0\n"):
+            with self.subTest(text=text):
+                before = self.archive.read_bytes()
+                draft = self.manifest()
+                table.write_bytes(text)
+                draft["toolchain_inputs"][str(table)] = hashlib.sha256(text).hexdigest()
+                licenses.pack(self.archive, draft, self.roots)
+                self.archive.write_bytes(before)
+                table.write_bytes(UNICODE_TEXT + b"\nint b;\n")
+
+    def test_a_generated_file_is_read_from_the_build_directory(self):
+        self.packed()
+        with zipfile.ZipFile(self.archive) as bundle:
+            self.assertIn(b"Copyright 2025 Table Authors\n    License: source/LICENSE\n"
+                          b"    Example: generated:wasm32:gen/table.h\n", bundle.read(NOTICES))
+
+    def test_a_generated_file_without_its_build_directory_fails(self):
+        del self.roots["generated:wasm32"]
+        with self.assertRaisesRegex(ValueError, "no checkout to read generated:wasm32:gen/table.h"):
+            licenses.pack(self.archive, self.manifest(), self.roots)
+
+    def test_a_renamed_webgpu_port_warns_and_keeps_its_texts(self):
+        def output(manifest):
+            with contextlib.redirect_stderr(io.StringIO()) as errors:
+                licenses.pack(self.archive, manifest, self.roots)
+            return errors.getvalue()
+        before = self.archive.read_bytes()
+        self.assertEqual(output(self.manifest()), "")
+        self.archive.write_bytes(before)
+        ports = self.sdk / "emscripten/cache/ports"
+        (ports / "emdawnwebgpu_pkg").rename(ports / "new_port")
+        manifest = self.manifest()
+        header = ports / "new_port/webgpu/webgpu.h"
+        manifest["toolchain_inputs"] = {str(header) if "emdawnwebgpu_pkg" in name else name: digest
+                                        for name, digest in manifest["toolchain_inputs"].items()}
+        manifest["toolchain_inputs"][str(header)] = hashlib.sha256(header.read_bytes()).hexdigest()
+        manifest["exhaustive"] = True
+        warning = output(manifest)
+        self.assertIn("::warning::the WebGPU headers moved: expected a folder named emdawnwebgpu_pkg", warning)
+        self.assertIn("new_port/webgpu/webgpu.h", warning)
+        with zipfile.ZipFile(self.archive) as bundle:
+            self.assertEqual(bundle.read(licenses.member_path("headers:webgpu/NOTICE")), NOTICE_TEXT)
+            self.assertIn(licenses.member_path(licenses.DAWN_LICENSE), bundle.namelist())
 
     def test_manifest_of_an_archive_without_license_files_gains_nothing(self):
         self.assertEqual(sorted(self.manifest()["licenses"]), [
@@ -226,8 +344,8 @@ class ArchiveLicenseTest(unittest.TestCase):
 
     def test_header_license_absent_from_the_archive_fails(self):
         manifest = self.packed()
-        self.rewrite(manifest, {licenses.member_path(name): None for name in licenses.HEADER_LICENSES})
-        for license_id in licenses.HEADER_LICENSES:
+        self.rewrite(manifest, {licenses.member_path(name): None for name in licenses.REQUIRED})
+        for license_id in licenses.REQUIRED:
             message = f"the archive has no {license_id}, which its compiled headers need"
             self.assertProblem(manifest, message)
             self.assertIn(message, licenses.check(self.archive))
@@ -259,6 +377,40 @@ class ArchiveLicenseTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     licenses.pack(self.archive, self.manifest(), self.roots)
                 path.write_bytes(before)
+
+    def test_notices_name_the_license_and_an_example(self):
+        self.packed()
+        with zipfile.ZipFile(self.archive) as bundle:
+            text = bundle.read(NOTICES).decode()
+        self.assertIn("\nCopyright 2026 Valve Corporation\n    License: headers/apache-2.0/LICENSE\n"
+                      "    Example: source:include/third_party/vulkan/vk.h\n", text)
+        self.assertIn(GRANT_TEXT.decode().rstrip("\n") + "\n    License: "
+                      "source/third_party/externals/zlib/LICENSE\n", text)
+        self.assertNotIn(str(self.tmp), text)
+
+    def test_notice_missing_from_every_packed_text_fails(self):
+        manifest = self.packed()
+        self.assertEqual(licenses.check(self.archive, manifest, self.roots), [])
+        with zipfile.ZipFile(self.archive) as bundle:
+            text = bundle.read(NOTICES)
+        for line in (b"Copyright 2026 Valve Corporation\n", b" * Each contributor grants a patent license.\n"):
+            self.assertIn(line, text)
+            self.rewrite(manifest, {NOTICES: text.replace(line, b"")})
+            problems = licenses.check(self.archive, manifest, self.roots)
+            self.assertEqual(sum(problem.startswith("no packed text contains 'Copyright 20")
+                                 for problem in problems), 1, problems)
+
+    def test_notices_are_read_whole(self):
+        for text, expected in (
+                ("/* Copyright (C) 1996-2026 by\n * David Turner, Robert Wilhelm, and\n * Werner Lemberg.\n *\n */",
+                 ["Copyright (C) 1996-2026 by David Turner, Robert Wilhelm, and Werner Lemberg."]),
+                ("// Copyright 2001-2015\n// Francesco\n// Permission", ["Copyright 2001-2015 Francesco"]),
+                ("//  Copyright (2022) Technology\n//      Solutions\n//\n", ["Copyright (2022) Technology Solutions"]),
+                ('  "Copyright (C) 2015 Intel Corporation\\n" \\\n  "x"\n', ["Copyright (C) 2015 Intel Corporation"]),
+                ('// Copyright (c) 2019, "WebGPU native" developers\n', ['Copyright (c) 2019, "WebGPU native" developers']),
+                ("top->copyright = 1;\n/* copyright notice in zlib.h */", []),
+                (' * in "How to Optimize for the Pentium Processors", Copyright (c) 1996,\n * 1997', [])):
+            self.assertEqual(licenses.copyright_lines(text.encode()), expected)
 
     def test_patch_of_unlicensed_or_unnamed_files_is_a_gap(self):
         manifest = self.manifest()
@@ -390,6 +542,8 @@ class WorkflowTest(unittest.TestCase):
         self.assertLess(check, names.index("Upload artifact"))
         self.assertIn("matrix.variant == 'graphite-webgpu'", steps[check]["if"])
         self.assertIn("archive_licenses.py check", steps[check]["run"])
+        for option in ("--source-root", "--out-dir", "--toolchain-root"):
+            self.assertIn(option, steps[check]["run"])
 
     def test_release_checks_the_archive_before_publishing(self):
         jobs = yaml.safe_load((REPO / ".github/workflows/build-skia.yml").read_text())["jobs"]

@@ -608,6 +608,7 @@ jobs:
             --toolchain-root "$source_root/third_party/externals/emsdk/upstream" \
             --expect-skia-revision "$SKIA_REVISION" --expect-dawn-revision "$DAWN_REVISION"
           python3 tools/archive_licenses.py pack "$ARCHIVE" --manifest "$draft" --source-root "$source_root" \
+            --out-dir "$ARCH=build/tmp/skia/wasm_${CONFIG}_${ARCH}_${VARIANT}" \
             --toolchain-root "$source_root/third_party/externals/emsdk/upstream"
 
       - name: Build Graphite WebGPU C++ smoke consumer
@@ -696,7 +697,9 @@ jobs:
         shell: bash
         run: |
           python3 tools/archive_licenses.py check "${{ steps.archive.outputs.name }}.zip" \
-            --manifest provenance-assets/*.legal-manifest.sha256-*.json
+            --manifest provenance-assets/*.legal-manifest.sha256-*.json --source-root build/src/skia \
+            --out-dir "${{ matrix.arch }}=build/tmp/skia/wasm_${{ matrix.config || 'Release' }}_${{ matrix.arch }}_${{ matrix.variant }}" \
+            --toolchain-root build/src/skia/third_party/externals/emsdk/upstream
 
       # Linux and Windows cells publish the same two records the Apple cells
       # do: a legal manifest and a toolchain receipt, written beside the

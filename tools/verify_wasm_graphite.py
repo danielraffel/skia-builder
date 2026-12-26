@@ -28,6 +28,8 @@ REQUIRED = {
     "webgpu": re.compile(r"^\s+U wgpu[A-Z][A-Za-z0-9_]+$", re.MULTILINE),
 }
 METADATA_PATH = "build/wasm-graphite-webgpu/metadata.json"
+# In the order the build applies them (GRAPHITE_WASM_PATCHES in build-skia.py).
+PATCHES = ("dawn_graphite_webgpu_emscripten.patch", "graphite_wasm_storage_and_immediates.patch")
 
 
 def symbols(archive: Path) -> str:
@@ -84,19 +86,19 @@ def verify(archive: Path, metadata: Path) -> list[str]:
             else:
                 if packaged != data:
                     problems.append("packaged metadata does not match the supplied metadata")
-        if len(patch_entries) != 1:
-            problems.append("metadata must name exactly one DawnCaps patch")
-        else:
-            patch_name = patch_entries[0].get("file")
-            expected_digest = patch_entries[0].get("sha256")
+        if [entry.get("file") for entry in patch_entries] != list(PATCHES):
+            problems.append("metadata must name exactly these Skia patches, in order: " + ", ".join(PATCHES))
+        for entry in patch_entries:
+            patch_name = entry.get("file")
+            expected_digest = entry.get("sha256")
             candidates = [name for name in names
                           if name.endswith("/" + str(patch_name)) or name == patch_name]
             if len(candidates) != 1:
-                problems.append("archive does not contain the metadata patch")
+                problems.append(f"archive does not contain the metadata patch {patch_name}")
             else:
                 actual = hashlib.sha256(bundle.read(candidates[0])).hexdigest()
                 if actual != expected_digest:
-                    problems.append("archive patch digest does not match metadata")
+                    problems.append(f"archive patch digest does not match metadata: {patch_name}")
     text = symbols(archive)
     missing = [name for name, pattern in REQUIRED.items() if not pattern.search(text)]
     if missing:

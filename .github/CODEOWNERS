@@ -15,6 +15,7 @@
 /tools/write_windows_toolchain_provenance.py @danielraffel
 /tools/write_apple_toolchain_receipt.py @danielraffel
 /tools/write_legal_manifest.py @danielraffel
+/tools/archive_licenses.py @danielraffel
 /tools/apple_archive.py @danielraffel
 /tools/compare_archive_members.py @danielraffel
 /tools/release_asset_guard.py @danielraffel

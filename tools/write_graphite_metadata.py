@@ -58,10 +58,10 @@ def main() -> int:
     parser.add_argument("--dawn-commit", required=True)
     parser.add_argument("--milestone", type=int, required=True)
     parser.add_argument("--emsdk-version", default="6.0.2")
-    parser.add_argument("--patch", type=Path, required=True)
+    parser.add_argument("--patch", type=Path, required=True, action="append",
+                        help="repeat for each patch, in the order they were applied")
     parser.add_argument("--gn-args-file", type=Path, required=True)
     args = parser.parse_args()
-    patch = args.patch.resolve()
     effective_args_text = args.gn_args_file.read_text(encoding="utf-8")
     try:
         effective_args = effective_graphite_args(effective_args_text)
@@ -75,7 +75,7 @@ def main() -> int:
         "target": "wasm32",
         "backend": "graphite-webgpu",
         "patched": True,
-        "patches": [{"file": patch.name, "sha256": digest(patch)}],
+        "patches": [{"file": patch.name, "sha256": digest(patch)} for patch in args.patch],
         "gn_args": {**effective_args, "effective_text": effective_args_text},
         "compile_flags": ["-fno-exceptions", "-fno-rtti"],
         "defines": ["__EMSCRIPTEN__"],

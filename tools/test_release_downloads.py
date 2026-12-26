@@ -53,6 +53,16 @@ class ReleaseDownloadsTest(unittest.TestCase):
         updated = updated_body(original, "159", "v8-m159")
         self.assertTrue(updated.startswith(body + "\n"))
 
+    def test_the_xcframework_signature_is_listed_with_its_archive(self):
+        signature = f"Skia.xcframework.provenance-attestation.sha256-{'c' * 64}.sigstore.json"
+        base = f"https://github.com/{REPO}/releases/download/chrome/m161"
+        row = f"| Apple XCFramework | [Build attestation]({base}/{signature}) |"
+        for names, listed in ((["Skia.xcframework.zip", signature], True),
+                              (["Skia.xcframework.zip"], False), ([signature], False)):
+            with self.subTest(names=names):
+                body = render("https://github.com", REPO, "chrome/m161", "a" * 40, list(map(Path, names)))
+                self.assertEqual(row in body.split("## Build records")[1].splitlines(), listed)
+
 
 if __name__ == "__main__":
     unittest.main()

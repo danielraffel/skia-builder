@@ -92,22 +92,24 @@ def render(server, repo, tag, revision, files):
         f" and [build and toolchain notes]({project}/blob/{revision}/README.md).",
     ]
     rows = []
-    for target, (platform, description) in (TARGETS | ADDITIONAL_TARGETS).items():
-        stem = f"skia-build-{target}"
+    recorded = {f"skia-build-{target}": f"{platform} · {description}"
+                for target, (platform, description) in (TARGETS | ADDITIONAL_TARGETS).items()}
+    recorded["Skia.xcframework"] = "Apple XCFramework"
+    for stem, label in recorded.items():
         if f"{stem}.zip" not in assets:
             continue
         records = [
-            link(name, label)
-            for kind, label in (
+            link(name, record)
+            for kind, record in (
                 (r"legal-manifest", "License inventory"),
                 (r"[^.]+-toolchain", "Toolchain receipt"),
                 (r"provenance-attestation", "Build attestation"),
             )
             for name in sorted(assets)
-            if re.fullmatch(rf"{stem}\.{kind}\.sha256-[0-9a-f]{{64}}\.(?:sigstore\.)?json", name)
+            if re.fullmatch(rf"{re.escape(stem)}\.{kind}\.sha256-[0-9a-f]{{64}}\.(?:sigstore\.)?json", name)
         ]
         if records:
-            rows.append(f"| {platform} · {description} | {' · '.join(records)} |")
+            rows.append(f"| {label} | {' · '.join(records)} |")
 
     lines += ["", "## Build records", ""]
     lock = "skia-release-lock.json"

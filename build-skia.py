@@ -239,6 +239,13 @@ PATCH_SCRIPT_PLATFORMS = {
     "apply_windows_arm64ec_avx.py": {"win"},
 }
 
+# Skia patches for the graphite-webgpu variant only, in the order they apply. The
+# archive ships them and its metadata names them, so a failed one stops the build.
+GRAPHITE_WASM_PATCHES = (
+    "dawn_graphite_webgpu_emscripten.patch",
+    "graphite_wasm_storage_and_immediates.patch",
+)
+
 # Directories to package
 PACKAGE_DIRS = [
     "include",
@@ -1621,7 +1628,7 @@ skia_enable_svg = false
 
         # Apply .patch files using git apply
         for patch_file in sorted(patches_dir.glob("*.patch")):
-            if patch_file.name == "dawn_graphite_webgpu_emscripten.patch" and getattr(self, "variant", "gpu") != "graphite-webgpu":
+            if patch_file.name in GRAPHITE_WASM_PATCHES and getattr(self, "variant", "gpu") != "graphite-webgpu":
                 continue
             colored_print(f"Applying patch: {patch_file.name}", Colors.OKBLUE)
 
@@ -1661,7 +1668,7 @@ skia_enable_svg = false
                 subprocess.run(["git", "apply", str(patch_file)], check=True)
                 colored_print(f"  Applied {patch_file.name} successfully.", Colors.OKGREEN)
             except subprocess.CalledProcessError as e:
-                if patch_file.name == "dawn_graphite_webgpu_emscripten.patch":
+                if patch_file.name in GRAPHITE_WASM_PATCHES:
                     raise
                 colored_print(f"  Warning: Failed to apply {patch_file.name}: {e}", Colors.WARNING)
 

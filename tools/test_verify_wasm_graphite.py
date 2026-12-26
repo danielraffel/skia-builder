@@ -22,11 +22,35 @@ class GraphiteVerifierTests(unittest.TestCase):
         value = {"backend": "graphite-webgpu", "patched": True, "gn_args": {
             "skia_enable_graphite": True, "skia_enable_ganesh": False,
             "skia_use_webgpu": True, "skia_use_webgl": False, "skia_use_gl": False},
-            "patches": [{"file": "caps.patch", "sha256": hashlib.sha256(b"patch").hexdigest()}]}
+            "patches": [{"file": name, "sha256": hashlib.sha256(b"patch").hexdigest()}
+                        for name in verify_wasm_graphite.PATCHES]}
         value.update(changes)
         path = root / "metadata.json"
         path.write_text(json.dumps(value))
         return path
+
+    def add_patches(self, bundle):
+        for name in verify_wasm_graphite.PATCHES:
+            bundle.writestr(name, b"patch")
+
+    def test_metadata_must_name_every_patch_once_and_in_order(self):
+        first, second = ({"file": name, "sha256": hashlib.sha256(b"patch").hexdigest()}
+                         for name in verify_wasm_graphite.PATCHES)
+        for patches, accepted in (([first, second], True), ([first], False), ([second], False), ([], False),
+                                  ([second, first], False), ([first, second, second], False)):
+            with self.subTest(patches=[entry["file"] for entry in patches]), \
+                    tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                metadata = self.metadata(root, patches=patches)
+                archive = root / "slice.zip"
+                with zipfile.ZipFile(archive, "w") as bundle:
+                    self.add_patches(bundle)
+                    bundle.writestr(verify_wasm_graphite.METADATA_PATH, metadata.read_bytes())
+                with patch.object(verify_wasm_graphite, "symbols", return_value=GRAPHITE_SYMBOLS):
+                    problems = verify_wasm_graphite.verify(archive, metadata)
+                self.assertEqual([] if accepted else [
+                    "metadata must name exactly these Skia patches, in order: "
+                    + ", ".join(verify_wasm_graphite.PATCHES)], problems)
 
     def test_accepts_graphite_symbols_and_rejects_ganesh(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -34,7 +58,7 @@ class GraphiteVerifierTests(unittest.TestCase):
             metadata = self.metadata(root)
             archive = root / "slice.zip"
             with zipfile.ZipFile(archive, "w") as bundle:
-                bundle.writestr("caps.patch", b"patch")
+                self.add_patches(bundle)
                 bundle.writestr(verify_wasm_graphite.METADATA_PATH, metadata.read_bytes())
             common_api = (
                 "000000b8 T SkImage::readPixels(GrDirectContext*, SkImageInfo const&, "
@@ -59,7 +83,7 @@ class GraphiteVerifierTests(unittest.TestCase):
             metadata = self.metadata(root, patched=False)
             archive = root / "slice.zip"
             with zipfile.ZipFile(archive, "w") as bundle:
-                bundle.writestr("caps.patch", b"patch")
+                self.add_patches(bundle)
                 bundle.writestr(verify_wasm_graphite.METADATA_PATH, metadata.read_bytes())
             with patch.object(verify_wasm_graphite, "symbols", return_value=GRAPHITE_SYMBOLS):
                 self.assertTrue(verify_wasm_graphite.verify(archive, metadata))
@@ -70,7 +94,7 @@ class GraphiteVerifierTests(unittest.TestCase):
             metadata = self.metadata(root)
             archive = root / "slice.zip"
             with zipfile.ZipFile(archive, "w") as bundle:
-                bundle.writestr("caps.patch", b"patch")
+                self.add_patches(bundle)
                 bundle.writestr(verify_wasm_graphite.METADATA_PATH, metadata.read_bytes())
             with patch.object(verify_wasm_graphite, "symbols",
                               return_value=GRAPHITE_SYMBOLS + "00000001 T drawTriangles()"):
@@ -88,7 +112,7 @@ class GraphiteVerifierTests(unittest.TestCase):
             metadata = self.metadata(root)
             archive = root / "slice.zip"
             with zipfile.ZipFile(archive, "w") as bundle:
-                bundle.writestr("caps.patch", b"patch")
+                self.add_patches(bundle)
             with patch.object(verify_wasm_graphite, "symbols",
                               return_value=GRAPHITE_SYMBOLS):
                 problems = verify_wasm_graphite.verify(archive, metadata)

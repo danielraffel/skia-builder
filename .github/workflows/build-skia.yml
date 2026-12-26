@@ -103,7 +103,7 @@ jobs:
 
   resolve-skia:
     needs: release-preflight
-    if: ${{ !cancelled() && (needs.release-preflight.result == 'skipped' || needs.release-preflight.outputs.proceed == 'true') }}
+    if: ${{ !cancelled() && (needs.release-preflight.result == 'skipped' || (needs.release-preflight.result == 'success' && needs.release-preflight.outputs.proceed == 'true')) }}
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.lock.outputs.tag }}
@@ -126,15 +126,27 @@ jobs:
           TEST_MODE: ${{ inputs.test_mode }}
           GH_TOKEN: ${{ github.token }}
           SKIP_RELEASE: ${{ inputs.skip_release }}
-          PLATFORMS: ${{ inputs.platforms || 'all' }}
+          PLATFORMS: ${{ inputs.platforms }}
         run: |
           set -euo pipefail
+          # The build jobs read an empty value as all, the publish jobs do not.
+          if [ -z "${PLATFORMS//[[:space:]]/}" ]; then
+            echo "::error::platforms is empty; name the platforms to build, or all"
+            exit 1
+          fi
           # Only main may write to a release. The publish jobs also carry this
           # condition; failing here says so before the build instead of
           # silently skipping the publish at the end of it.
           if [ "$SKIP_RELEASE" != "true" ] && [ "$GITHUB_REF" != "refs/heads/main" ] \
              && { [ "$PLATFORMS" = "all" ] || [ -n "$RELEASE_TAG" ]; }; then
             echo "::error::publishing a release is allowed only from main (this run is $GITHUB_REF); dispatch from main, or set skip_release"
+            exit 1
+          fi
+          # Main signs every archive it builds, for good, but the backfill jobs
+          # are skipped below release-preflight, so nothing would be published.
+          if [ "$SKIP_RELEASE" != "true" ] && [ "$TEST_MODE" != "true" ] \
+             && [ "$GITHUB_REF" = "refs/heads/main" ] && [ "$PLATFORMS" != "all" ]; then
+            echo "::error::this run would sign its archives and publish none of them: publishing single platforms does not work yet; set skip_release to build without publishing"
             exit 1
           fi
           lock_args=()
@@ -168,9 +180,13 @@ jobs:
           name: skia-release-lock
           path: skia-release-lock.json
 
+  # Only a full release from main runs release-preflight. GitHub skips every job
+  # below a skipped one unless its condition calls a status function, so the
+  # build and signing jobs call !cancelled() and name the results they need.
+  # An output alone is not enough: a job can write it and then fail.
   select-matrix:
     needs: resolve-skia
-    if: needs.resolve-skia.outputs.proceed == 'true'
+    if: ${{ !cancelled() && needs.resolve-skia.result == 'success' && needs.resolve-skia.outputs.proceed == 'true' }}
     runs-on: ubuntu-24.04
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
@@ -214,6 +230,7 @@ jobs:
 
   build-skia:
     needs: [resolve-skia, select-matrix]
+    if: ${{ !cancelled() && needs.resolve-skia.result == 'success' && needs.select-matrix.result == 'success' }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.select-matrix.outputs.matrix) }}
@@ -572,20 +589,49 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # TODO(lane-skia-builder-wasm-legal): wire the shared legal and
-          # emsdk manifests here after that lane lands on origin/main.
           package_dir="build/${{ matrix.platform }}-${{ matrix.variant }}"
           mkdir -p "$package_dir"
-          cp patches/dawn_graphite_webgpu_emscripten.patch "$package_dir/"
+          # Every patch the build applied, in the order it applied them.
+          patch_args=()
+          for patch in dawn_graphite_webgpu_emscripten graphite_wasm_storage_and_immediates; do
+            cp "patches/$patch.patch" "$package_dir/"
+            patch_args+=(--patch "$package_dir/$patch.patch")
+          done
           emsdk_version="$(sed -n "s/^EMSDK_VERSION = ['\"]\([^'\"]*\)['\"]/\1/p" build/src/skia/bin/activate-emsdk)"
           : "${emsdk_version:?the producer emsdk pin is missing}"
           python3 tools/write_graphite_metadata.py "$package_dir/metadata.json" \
             --skia-commit "$SKIA_REVISION" --dawn-commit "$DAWN_REVISION" \
             --milestone "${{ needs.resolve-skia.outputs.milestone }}" \
-            --emsdk-version "$emsdk_version" --patch "$package_dir/dawn_graphite_webgpu_emscripten.patch" \
+            --emsdk-version "$emsdk_version" "${patch_args[@]}" \
             --gn-args-file "$package_dir/gn_args.txt"
           rm -f "${{ steps.archive.outputs.name }}.zip"
           zip -r "${{ steps.archive.outputs.name }}.zip" build/include "$package_dir"
+
+      # The license texts come from a draft manifest of the zip so far, and go
+      # in before anything verifies, links or records the archive.
+      - name: Add license texts to the Graphite WebGPU archive
+        if: steps.check.outputs.should_build == 'true' && matrix.variant == 'graphite-webgpu' && !inputs.test_mode
+        shell: bash
+        env:
+          CONFIG: ${{ matrix.config || 'Release' }}
+          ARCH: ${{ matrix.arch }}
+          VARIANT: ${{ matrix.variant }}
+          ARCHIVE: ${{ steps.archive.outputs.name }}.zip
+        run: |
+          set -euo pipefail
+          source_root=build/src/skia
+          # Under provenance/ so a draft with gaps reaches the diagnostics upload.
+          draft=provenance/draft-legal-manifest.json
+          python3 tools/write_legal_manifest.py "$draft" \
+            --archive "$ARCHIVE" --source-root "$source_root" \
+            --out-dir "$ARCH=build/tmp/skia/wasm_${CONFIG}_${ARCH}_${VARIANT}" \
+            --platform wasm --variant "$VARIANT" --configuration "$CONFIG" \
+            --gn "$PWD/$source_root/bin/gn" \
+            --toolchain-root "$source_root/third_party/externals/emsdk/upstream" \
+            --expect-skia-revision "$SKIA_REVISION" --expect-dawn-revision "$DAWN_REVISION"
+          python3 tools/archive_licenses.py pack "$ARCHIVE" --manifest "$draft" --source-root "$source_root" \
+            --out-dir "$ARCH=build/tmp/skia/wasm_${CONFIG}_${ARCH}_${VARIANT}" \
+            --toolchain-root "$source_root/third_party/externals/emsdk/upstream"
 
       - name: Build Graphite WebGPU C++ smoke consumer
         if: steps.check.outputs.should_build == 'true' && matrix.variant == 'graphite-webgpu' && !inputs.test_mode
@@ -667,6 +713,15 @@ jobs:
           python3 tools/write_emsdk_toolchain_receipt.py provenance/emsdk-toolchain.json \
             --archive "$ARCHIVE" --source-root "$source_root" --out-dir "$dir" \
             --content-addressed-dir provenance-assets
+
+      - name: Check the license texts in the Graphite WebGPU archive
+        if: steps.check.outputs.should_build == 'true' && matrix.variant == 'graphite-webgpu' && !inputs.test_mode
+        shell: bash
+        run: |
+          python3 tools/archive_licenses.py check "${{ steps.archive.outputs.name }}.zip" \
+            --manifest provenance-assets/*.legal-manifest.sha256-*.json --source-root build/src/skia \
+            --out-dir "${{ matrix.arch }}=build/tmp/skia/wasm_${{ matrix.config || 'Release' }}_${{ matrix.arch }}_${{ matrix.variant }}" \
+            --toolchain-root build/src/skia/third_party/externals/emsdk/upstream
 
       # Linux and Windows cells publish the same two records the Apple cells
       # do: a legal manifest and a toolchain receipt, written beside the
@@ -888,7 +943,12 @@ jobs:
   attest-apple:
     # Runs in test mode too (and finds nothing to attest), so the release job
     # that needs it is never skipped by it.
-    needs: build-skia
+    # A signature is a permanent public record, and nothing is published from
+    # another ref, so only a run on main signs. It signs with skip_release too,
+    # because rebind-provenance.yml and publish-apple-build.yml publish from it.
+    # Only a full release builds the XCFramework; it is signed here when it exists.
+    needs: [resolve-skia, build-skia, create-xcframework]
+    if: ${{ !cancelled() && needs.resolve-skia.result == 'success' && needs.build-skia.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.create-xcframework.result) && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -900,6 +960,12 @@ jobs:
         with:
           pattern: skia-build-*-release
           path: cells
+      - name: Download the XCFramework
+        if: needs.create-xcframework.result == 'success'
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: Skia.xcframework
+          path: xcframework
       - name: List the attested subjects
         id: subjects
         run: |
@@ -936,6 +1002,11 @@ jobs:
               sed -E 's#  (provenance-assets/)?#  #' >> subjects.sha256
             echo "$name" >> cells.txt
           done
+          # The XCFramework is made from the Apple cells and has no records of its own.
+          if [ -f xcframework/Skia.xcframework.zip ]; then
+            (cd xcframework && sha256sum Skia.xcframework.zip) >> subjects.sha256
+            echo Skia.xcframework >> cells.txt
+          fi
           cat subjects.sha256
           if [ ! -s subjects.sha256 ]; then
             echo "no Apple cell produced provenance records" >> "$GITHUB_STEP_SUMMARY"
@@ -975,7 +1046,7 @@ jobs:
   # dispatch builds no Linux), so this job waits for it without requiring it.
   attest-native:
     needs: [resolve-skia, build-skia, portable-linux-x64]
-    if: ${{ !cancelled() && needs.build-skia.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.portable-linux-x64.result) }}
+    if: ${{ !cancelled() && needs.resolve-skia.result == 'success' && needs.build-skia.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.portable-linux-x64.result) && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -1103,6 +1174,24 @@ jobs:
           name: skia-build-native-attestation
           path: attestation/*.sigstore.json
 
+  # A run that may publish must have signed. If a signing job were skipped, the
+  # publish jobs that need it would be skipped too, and the run would pass.
+  require-signing:
+    if: ${{ !cancelled() && !inputs.skip_release && github.ref == 'refs/heads/main' && needs.resolve-skia.result == 'success' && needs.resolve-skia.outputs.proceed == 'true' }}
+    needs: [resolve-skia, build-skia, attest-apple, attest-native]
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Require both signing jobs
+        env:
+          APPLE: ${{ needs.attest-apple.result }}
+          NATIVE: ${{ needs.attest-native.result }}
+        run: |
+          if [ "$APPLE" != success ] || [ "$NATIVE" != success ]; then
+            echo "::error::this run may publish, but signing did not succeed (attest-apple: $APPLE, attest-native: $NATIVE)"
+            exit 1
+          fi
+
   # Portable Linux x64 Skia+Dawn, built in an Ubuntu 22.04 container so the shipped
   # libskia.a / libdawn_combined.a carry a glibc 2.34 floor (loadable on Ubuntu 22.04+,
   # Debian 12+, RHEL/Rocky 9+, Fedora 35+). The default ubuntu-latest matrix cell leaked
@@ -1112,7 +1201,7 @@ jobs:
   # portable-linux-arm64 job is the tracked follow-up.)
   portable-linux-x64:
     needs: resolve-skia
-    if: ${{ needs.resolve-skia.outputs.proceed == 'true' && (inputs.platforms == 'all' || contains(inputs.platforms, 'linux')) }}
+    if: ${{ !cancelled() && needs.resolve-skia.result == 'success' && needs.resolve-skia.outputs.proceed == 'true' && (inputs.platforms == 'all' || contains(inputs.platforms, 'linux')) }}
     runs-on: ubuntu-24.04
     container:
       image: ubuntu@sha256:74b12b11ffa550fba1929ad4d8d16533c34f6612728469671afba1b03b66881c # ubuntu:22.04
@@ -1445,6 +1534,27 @@ jobs:
           provenance=(--test-mode)
           if [ "$TEST_MODE" != "true" ]; then provenance=(--attestation skia-build-native-attestation); fi
           python3 src/tools/require_wasm_archives.py --milestone "$MILESTONE" --archives . "${provenance[@]}"
+
+      - name: Require license texts in the Graphite WebGPU archive
+        if: ${{ !inputs.test_mode }}
+        env:
+          MILESTONE: ${{ needs.resolve-skia.outputs.milestone }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(./skia-build-wasm-wasm32-graphite-webgpu-release/*.zip)
+          # Milestones before 161 have no such archive; from 161 on exactly one must be here.
+          if [ "${#archives[@]}" -eq 0 ] && [ "$MILESTONE" -lt 161 ]; then exit 0; fi
+          if [ "${#archives[@]}" -ne 1 ]; then
+            echo "::error::expected one Graphite WebGPU archive, found ${#archives[@]}"
+            exit 1
+          fi
+          python3 src/tools/archive_licenses.py check "${archives[0]}" \
+            --manifest ./skia-build-wasm-wasm32-graphite-webgpu-release/provenance-assets/*.legal-manifest.sha256-*.json
+
+      - name: Require a signature for every archive
+        if: ${{ !inputs.test_mode }}
+        run: python3 src/tools/require_signed_archives.py --artifacts .
 
       # Re-running a release for an existing tag must not change published
       # bytes that consumers pinned.  Identical assets are skipped, new assets

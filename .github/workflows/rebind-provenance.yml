@@ -196,9 +196,11 @@ jobs:
           name: rebuild-evidence
           path: rebound/evidence/*
 
-  # Holds the OIDC grant; runs no third-party code and no build.
+  # Holds the OIDC grant; runs no third-party code and no build. Only main
+  # signs: a signature is permanent, and nothing is published from another ref.
   attest:
     needs: rebind
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       contents: read

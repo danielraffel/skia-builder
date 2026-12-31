@@ -82,12 +82,12 @@ An experimental `arm64ec` producer can be configured locally with
 matching Skia/Dawn and Pulp consumer link/runtime receipt exists.
 
 The ARM64 archive uses Dawn/Direct3D; OpenGL is disabled for that target. The
-release workflow builds the ARM64 archive alongside the x64 archives. To
-backfill an existing milestone release without rebuilding every platform, run
-the workflow with `platforms=win-arm64`, `release_tag=chrome/m153`,
-`skia_branch=chrome/m153`, and `skip_release=false`. A backfill builds the exact
-Skia/Dawn revision recorded in that release's `skia-release-lock.json`, not the
-branch head, so the new asset matches the rest of the release.
+release workflow builds the ARM64 archive alongside the x64 archives. Adding one
+platform to an existing release (a backfill) does not work at present: its
+publish job is always skipped, so a run on main for selected platforms is
+refused unless `skip_release=true`. With `release_tag` set, such a run builds the
+exact Skia/Dawn revision recorded in that release's `skia-release-lock.json`, not
+the branch head.
 
 ### Published assets are immutable
 
@@ -258,13 +258,8 @@ gh workflow run build-skia.yml -f skia_branch=chrome/m152
 gh workflow run build-skia.yml -f skia_branch=chrome/m152 -f platforms=all -f apple_runner=macos-15-intel
 ```
 
-To add missing Linux archives to an existing release, dispatch from `main` with
-`platforms=linux` and `release_tag` equal to `skia_branch`. Existing archives
-must have identical bytes; changed archives are refused:
-
-```bash
-gh workflow run build-skia.yml -f skia_branch=chrome/m158 -f release_tag=chrome/m158 -f platforms=linux
-```
+On `main`, selected platforms need `skip_release=true`. Without it the run is
+refused, because it would sign its archives and publish none of them.
 
 ### Provenance for Linux, Windows and Wasm archives
 
@@ -274,9 +269,9 @@ Linux, Windows and Wasm archives publish provenance records beside each ZIP. Eac
 - Linux: `<archive>.linux-toolchain.sha256-<digest>.json` (`tools/write_linux_toolchain_receipt.py`): the clang, `ar`, `ld`, glibc and libstdc++ release the build used, the base image, and the ELF machine and `.comment` string of every object;
 - Windows: `<archive>.msvc-toolchain.sha256-<digest>.json` (`tools/stage_windows_receipt.py`): the MSVC toolset and Windows SDK receipt that is also inside the archive, staged as its own asset after it is proven;
 - `<archive>.emsdk-toolchain.sha256-<digest>.json` records Skia's emsdk pin, the emcc and Clang versions, the Wasm compiler flags and the archive's SIMD setting.
-- `<archive>.provenance-attestation.sha256-<digest>.sigstore.json`: the Sigstore bundle of one `actions/attest-build-provenance` attestation over the archive, the manifest and the receipt, signed by the `attest-native` job (the Apple cells are signed by `attest-apple`). `gh attestation verify <archive> --repo danielraffel/skia-builder` verifies it.
+- `<archive>.provenance-attestation.sha256-<digest>.sigstore.json`: the Sigstore bundle of one `actions/attest-build-provenance` attestation over the archive, the manifest and the receipt, signed by the `attest-native` job (the Apple cells and `Skia.xcframework.zip` are signed by `attest-apple`). `gh attestation verify <archive> --repo danielraffel/skia-builder` verifies it.
 
-Each build job validates its records against its own archive before attestation. The Wasm release check requires both records for each archive and verifies that the bundle covers all three files. The Linux and Windows x64/arm64 backfills (`platforms=linux`, `win-arm64`, `win-x64`) publish the records and the bundle with the archives.
+Each build job validates its records against its own archive before attestation. The Wasm release check requires both records for each archive and verifies that the bundle covers all three files. The Linux and Windows x64/arm64 backfills (`platforms=linux`, `win-arm64`, `win-x64`) are written to publish the records and the bundle with the archives, but are refused at present.
 
 Linux and Android archives are checked with `tools/check_linux_archive.py` before upload: no static library may reference PartitionAlloc's `RawPtrBackupRefImpl` without a definition, which is why the Linux and Android GN args set `skia_use_partition_alloc = false`. That line is the one difference between the Android GN args and Pulp's `tools/build-skia-android.sh`.
 
@@ -284,7 +279,35 @@ When a matrix job or draft upload fails, rerun failed jobs on the original
 workflow run to reuse successful platform artifacts. If fixing a failed build
 requires a new builder commit, dispatch the same milestone from the updated main
 with a `release_reason`. To investigate one platform in isolation, use its
-selector with `skip_release=true`.
+selector with `skip_release=true`. Only runs on main sign their archives, because
+each signature is a permanent public record. A run that may publish fails unless
+every archive is signed.
+
+### Graphite WebGPU settings in the browser
+
+The `graphite-webgpu` Wasm archive adds two fields to `skgpu::graphite::DawnBackendContext`. Both have to be set before `MakeDawn()`, and neither switches on anything the device or browser does not support.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `fEnableStorageBuffers` | `false` | Read draw data from storage buffers instead of uniform buffers |
+| `fDisableImmediates` | `false` | Pass per-pass constants in a uniform buffer instead of WebGPU immediates |
+
+```cpp
+skgpu::graphite::DawnBackendContext backend{instance, device, device.GetQueue()};
+backend.fEnableStorageBuffers = true;  // where you have measured that it helps
+backend.fDisableImmediates = true;     // to turn immediates off
+```
+
+Storage buffers change some pixels, so reference pictures may need new copies. Compared with uniform buffers in 1024 x 1024 test scenes (headless Chrome 159, Apple GPU), a scene of mixed drawing differed in 331 pixels by 1 of 255 levels. The same scene with more colour stops in its gradients differed in 183,121 pixels, about 17% of the picture, by at most 3 levels; the colours with storage buffers were closer to the exact gradient. Immediates changed no pixel in these scenes.
+
+Neither setting has been tested on Android. Skia cannot tell which operating system it runs on, so an application that wants the untouched path there has to leave storage buffers off and turn immediates off itself:
+
+```cpp
+const bool android = EM_ASM_INT({
+    return navigator.userAgentData?.platform === "Android" || /Android/.test(navigator.userAgent);
+});
+backend.fDisableImmediates = android;
+```
 
 ### Automatic Skia Updates
 
@@ -327,4 +350,4 @@ If you've already built all platforms, you can create an XCFramework without reb
 gh workflow run create-xcframework.yml -f release_tag=chrome/m152
 ```
 
-This downloads mac, ios, and visionos artifacts from the specified release and creates a combined XCFramework.
+This downloads mac, ios, and visionos artifacts from the specified release and creates a combined XCFramework as a workflow artifact. It does not add it to the release: a published XCFramework needs a signature, and only `build-skia.yml` signs one.

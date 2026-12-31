@@ -8,6 +8,7 @@ provenance records, or the attestation is silently skipped.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import subprocess
 import tempfile
@@ -70,6 +71,18 @@ class AttestSubjectsTest(unittest.TestCase):
             self.assertEqual(sorted(cells.split()),
                              ["skia-build-ios-gpu-release", "skia-build-mac-universal-gpu-release"])
             self.assertEqual(subjects.count(".zip"), 2)
+
+    def test_only_the_apple_job_lists_the_xcframework(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            for name in ("skia-build-mac-universal-gpu-release", "skia-build-linux-x64-gpu-release"):
+                make_cell(work / "cells" / name, name)
+            (work / "xcframework").mkdir()
+            (work / "xcframework" / "Skia.xcframework.zip").write_bytes(b"framework")
+            _, subjects, cells = self.run_listing(work)
+            line = f"{hashlib.sha256(b'framework').hexdigest()}  Skia.xcframework.zip"
+            self.assertEqual(line in subjects.splitlines(), self.job == "attest-apple")
+            self.assertEqual("Skia.xcframework" in cells.split(), self.job == "attest-apple")
 
     def test_an_unrecognised_layout_fails_instead_of_skipping(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

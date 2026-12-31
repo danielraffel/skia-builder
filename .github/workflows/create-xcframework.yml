@@ -7,29 +7,18 @@ on:
         description: 'Release tag to download artifacts from (e.g., chrome/m150)'
         required: true
         type: string
-      upload_to_release:
-        description: 'Upload XCFramework to the release'
-        required: false
-        type: boolean
-        default: true
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
   create-xcframework:
-    # Only main may write to a release: a branch that predates a guard
-    # change would otherwise publish with its own, older copy of it.
-    if: ${{ !inputs.upload_to_release || github.ref == 'refs/heads/main' }}
+    # Makes a workflow artifact only. A published XCFramework needs a signature,
+    # and only build-skia.yml signs one.
     runs-on: macos-15
     permissions:
-      contents: write
+      contents: read
     steps:
-      - name: Checkout repository (release asset guard)
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          path: src
-
       - name: Download release artifacts
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -110,19 +99,6 @@ jobs:
 
       - name: Package XCFramework
         run: zip -ry Skia.xcframework.zip Skia.xcframework  # -y preserves symlinks
-
-      # Published assets are pinned by digest downstream. A changed
-      # XCFramework is refused; an identical re-run is a no-op.
-      - name: Upload XCFramework to release
-        if: ${{ inputs.upload_to_release }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: |
-          set -euo pipefail
-          python3 src/tools/release_asset_guard.py --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" \
-            publish Skia.xcframework.zip \
-            --repin-hint "consumers pinning {tag}/{asset}: sha256 {old} -> {new}"
 
       - name: Upload XCFramework artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

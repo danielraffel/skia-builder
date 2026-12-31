@@ -578,7 +578,7 @@ def forward_android_dawn_flags(build_gn: Path):
     args += [
       "--android_ndk_path=" + ndk,'''
     replacement = '''  if (is_android) {
-    foreach(flag, filter_include(extra_cflags, [ "-ffile-prefix-map=*", "-fmacro-prefix-map=*" ])) {
+    foreach(flag, extra_cflags) {
       args += [ "--cxx_flags=" + flag ]
     }
     args += [

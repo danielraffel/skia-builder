@@ -59,7 +59,7 @@ class AndroidPaths(unittest.TestCase):
                 self.assertIn("-fmacro-prefix-map=$ANDROID_NDK_HOME=ndk", summary)
                 self.assertIn("-ffile-prefix-map=$TMP_DIR=out", summary)
         text = action.read_text()
-        self.assertIn('filter_include(extra_cflags, [ "-ffile-prefix-map=*", "-fmacro-prefix-map=*" ])', text)
+        self.assertIn('foreach(flag, extra_cflags)', text)
         self.assertEqual(text.count('args += [ "--cxx_flags=" + flag ]'), 1)
         self.assertIn('"--android_platform=android-" + ndk_api', text)
 

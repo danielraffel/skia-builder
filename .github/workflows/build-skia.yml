@@ -680,6 +680,7 @@ jobs:
         shell: bash
         run: |
           : "${ANDROID_NDK_HOME:?ANDROID_NDK_HOME is not set}"
+          python3 tools/check_android_paths.py "${{ steps.archive.outputs.name }}.zip" --ndk "$ANDROID_NDK_HOME"
           export NM="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
           python3 tools/check_linux_archive.py "${{ steps.archive.outputs.name }}.zip"
 

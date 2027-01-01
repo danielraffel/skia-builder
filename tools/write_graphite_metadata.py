@@ -79,6 +79,8 @@ def main() -> int:
     parser.add_argument("--emsdk-version", default="6.0.2")
     parser.add_argument("--patch", type=Path, required=True, action="append",
                         help="repeat for each patch, in the order they were applied")
+    parser.add_argument("--variant", default="graphite-webgpu",
+                        choices=("graphite-webgpu", "graphite-webgpu-simd"))
     parser.add_argument("--gn-args-file", type=Path, required=True)
     args = parser.parse_args()
     effective_args_text = args.gn_args_file.read_text(encoding="utf-8")
@@ -87,6 +89,10 @@ def main() -> int:
         compile_flags = graphite_compile_flags(effective_args_text)
     except ValueError as error:
         parser.error(str(error))
+    values = parse_gn_args(effective_args_text)
+    simd = args.variant == "graphite-webgpu-simd"
+    if values.get("variant", "graphite-webgpu") != args.variant or values.get("skia_wasm_simd", False) is not simd:
+        parser.error("GN summary does not match the requested Graphite variant")
     payload = {
         "schema": 1,
         "skia": {"commit": args.skia_commit, "milestone": args.milestone},
@@ -103,6 +109,10 @@ def main() -> int:
         "jspi": False,
         "pthreads": False,
     }
+    if simd:
+        payload["variant"] = args.variant
+        payload["gn_args"]["skia_wasm_simd"] = True
+        payload["compile_flags"].append("-msimd128")
     args.output.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return 0
 

@@ -242,6 +242,8 @@ PATCH_SCRIPT_PLATFORMS = {
 
 # Skia patches for the graphite-webgpu variant only, in the order they apply. The
 # archive ships them and its metadata names them, so a failed one stops the build.
+GRAPHITE_VARIANTS = ("graphite-webgpu", "graphite-webgpu-simd")
+SIMD_VARIANTS = ("gpu-simd", "graphite-webgpu-simd")
 GRAPHITE_WASM_PATCHES = (
     "dawn_graphite_webgpu_emscripten.patch",
     "graphite_wasm_storage_and_immediates.patch",
@@ -611,8 +613,8 @@ class SkiaBuildScript:
         parser.add_argument("-archs", help="Target architectures (comma-separated)")
         parser.add_argument("-branch", help="Skia Git branch to checkout", default="main")
         parser.add_argument("-revision", help="Immutable Skia commit to build (40 hex characters)")
-        parser.add_argument("-variant", choices=["cpu", "gpu", "gpu-simd", "graphite-webgpu"], default="gpu",
-                           help="Build variant: cpu, gpu, or gpu-simd (WebAssembly SIMD128)")
+        parser.add_argument("-variant", choices=["cpu", "gpu", "gpu-simd", *GRAPHITE_VARIANTS], default="gpu",
+                           help="Build variant (SIMD and Graphite require WebAssembly)")
         parser.add_argument("-target", choices=["device", "simulator", "all"], default="all",
                            help="Build target for iOS/visionOS: device, simulator, or all")
         parser.add_argument("--shallow", action="store_true", help="Perform a shallow clone of the Skia repository")
@@ -640,8 +642,8 @@ class SkiaBuildScript:
         if self.revision and not re.fullmatch(r"[0-9a-f]{40}", self.revision):
             parser.error("-revision must be a full 40-character lowercase commit SHA")
         self.variant = args.variant
-        if self.variant in ("gpu-simd", "graphite-webgpu") and self.platform != "wasm":
-            parser.error("-variant gpu-simd is only supported for wasm")
+        if self.variant in ("gpu-simd", *GRAPHITE_VARIANTS) and self.platform != "wasm":
+            parser.error(f"-variant {self.variant} is only supported for wasm")
         self.target = args.target
         self.shallow_clone = args.shallow
         self.create_zip_all = args.zip_all
@@ -723,6 +725,8 @@ class SkiaBuildScript:
         match = re.search(r"^#define SK_MILESTONE ([0-9]+)$", version.read_text(), re.MULTILINE)
         if not match:
             raise SystemExit(f"Cannot read the Skia milestone from {version}")
+        if self.variant == "graphite-webgpu-simd" and int(match.group(1)) < 161:
+            raise SystemExit("Graphite SIMD requires Skia M161 or later")
         if int(match.group(1)) < 160:
             if self.variant == "gpu-simd":
                 raise SystemExit("The gpu-simd variant requires Skia M160 or later")
@@ -811,12 +815,12 @@ class SkiaBuildScript:
         if self.variant == "cpu":
             gn_args += PLATFORM_GN_ARGS_CPU[self.platform]
             gn_args += CPU_ONLY_GN_ARGS
-        elif self.variant == "graphite-webgpu":
+        elif self.variant in GRAPHITE_VARIANTS:
             gn_args += PLATFORM_GN_ARGS["graphite-webgpu"]
         else:
             gn_args += PLATFORM_GN_ARGS[self.platform]
         gn_args += RELEASE_GN_ARGS
-        if self.variant == "graphite-webgpu":
+        if self.variant in GRAPHITE_VARIANTS:
             # RELEASE_GN_ARGS is shared with the Ganesh wasm row and enables
             # GL for that producer. Reassert the exclusive Graphite contract
             # after the shared block so the effective GN values are unambiguous.
@@ -830,7 +834,7 @@ skia_use_gl = false
 skia_use_vulkan = false
 skia_use_metal = false
 """
-        if self.variant == "gpu-simd":
+        if self.variant in SIMD_VARIANTS:
             gn_args += "skia_wasm_simd = true\n"
 
         if self.config == 'Debug':
@@ -1262,7 +1266,7 @@ skia_use_metal = false
         dest_dir.mkdir(parents=True, exist_ok=True)
 
         for dir_path in PACKAGE_DIRS:
-            if self.variant == "graphite-webgpu" and dir_path == "third_party/externals/dawn/include":
+            if self.variant in GRAPHITE_VARIANTS and dir_path == "third_party/externals/dawn/include":
                 continue
             src_path = SKIA_SRC_DIR / dir_path
             if src_path.exists() and src_path.is_dir():
@@ -1539,12 +1543,12 @@ skia_use_metal = false
             return android_gn_args(arch, "$ANDROID_NDK_HOME", summary=True).strip()
         if self.variant == "cpu":
             gn_args = BASIC_GN_ARGS + PLATFORM_GN_ARGS_CPU[self.platform] + CPU_ONLY_GN_ARGS
-        elif self.variant == "graphite-webgpu":
+        elif self.variant in GRAPHITE_VARIANTS:
             gn_args = BASIC_GN_ARGS + PLATFORM_GN_ARGS["graphite-webgpu"]
         else:
             gn_args = BASIC_GN_ARGS + PLATFORM_GN_ARGS[self.platform]
         gn_args += RELEASE_GN_ARGS
-        if self.variant == "graphite-webgpu":
+        if self.variant in GRAPHITE_VARIANTS:
             gn_args += """
 skia_enable_ganesh = false
 skia_enable_graphite = true
@@ -1554,7 +1558,7 @@ skia_use_webgl = false
 skia_use_gl = false
 skia_use_vulkan = false
 """
-        if self.variant == "gpu-simd":
+        if self.variant in SIMD_VARIANTS:
             gn_args += "skia_wasm_simd = true\n"
         target_cpu = ANDROID_ABI_CPU[arch] if self.platform == "android" else arch
         if self.platform == "wasm":
@@ -1652,7 +1656,7 @@ skia_use_vulkan = false
 
         # Apply .patch files using git apply
         for patch_file in sorted(patches_dir.glob("*.patch")):
-            if patch_file.name in GRAPHITE_WASM_PATCHES and getattr(self, "variant", "gpu") != "graphite-webgpu":
+            if patch_file.name in GRAPHITE_WASM_PATCHES and getattr(self, "variant", "gpu") not in GRAPHITE_VARIANTS:
                 continue
             colored_print(f"Applying patch: {patch_file.name}", Colors.OKBLUE)
 
@@ -1762,7 +1766,7 @@ skia_use_vulkan = false
             self.package_icu_data(BASE_DIR / "share")
 
         # Copy generated Dawn headers (for Graphite WebGPU backend)
-        if self.variant not in ("cpu", "graphite-webgpu"):
+        if self.variant not in ("cpu", *GRAPHITE_VARIANTS):
             # Use the first arch's build dir for generated headers (they're the same across archs)
             first_arch = self.archs[0]
             build_dir = TMP_DIR / f"{self.platform}_{self.config}_{first_arch}_{self.variant}"

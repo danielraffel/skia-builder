@@ -12,6 +12,10 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+from archive_cell import cell_for_archive
+from check_wasm_package import resolve_objdump, simd_members
+from write_graphite_metadata import parse_gn_args
+
 FORBIDDEN = (
     # Shared SkImage and SkMesh APIs retain GrDirectContext* parameters in CPU builds.
     ("GrDirectContext", re.compile(
@@ -60,7 +64,7 @@ HEADERS = (
 )
 
 
-def symbols(archive: Path) -> str:
+def symbols(archive: Path, *, emcc: str | None = None, simd: bool = False) -> str:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         with zipfile.ZipFile(archive) as bundle:
@@ -81,6 +85,12 @@ def symbols(archive: Path) -> str:
         libraries = sorted(root.rglob("*.a"))
         if not libraries:
             raise ValueError("archive contains no static libraries")
+        if emcc:
+            tagged, executing = simd_members(libraries, resolve_objdump(emcc))
+            if simd and not (tagged and executing):
+                raise ValueError("Graphite SIMD requires both simd128 tags and SIMD instructions")
+            if not simd and (tagged or executing):
+                raise ValueError("scalar Graphite archive contains SIMD objects")
         output = []
         for library in libraries:
             result = subprocess.run(["llvm-nm", "-C", str(library)], capture_output=True, text=True)
@@ -90,7 +100,7 @@ def symbols(archive: Path) -> str:
         return "\n".join(output)
 
 
-def undefined_promises(text: str) -> list[str]:
+def undefined_promises(text: str, directory: str = LIBRARY_DIR) -> list[str]:
     """Promised symbols that their own library does not define, from ``symbols``."""
     parts = re.split(r"(?m)^library (\S+)$", text)
     listings = dict(zip(parts[1::2], parts[2::2]))
@@ -99,17 +109,34 @@ def undefined_promises(text: str) -> list[str]:
         for name in names:
             pattern = re.escape(name).replace(r"\#", r"\d+")
             end = "" if name.endswith("(") else "(?!\\S)"
-            if not re.search(rf"(?m)^[0-9a-f]+ [TD] {pattern}{end}", listings.get(LIBRARY_DIR + library, "")):
+            if not re.search(rf"(?m)^[0-9a-f]+ [TD] {pattern}{end}", listings.get(directory + library, "")):
                 missing.append(f"{library} does not define {name}")
     return missing
 
 
-def verify(archive: Path, metadata: Path) -> list[str]:
+def verify(archive: Path, metadata: Path, variant: str = "graphite-webgpu",
+           emcc: str | None = None) -> list[str]:
+    if variant not in ("graphite-webgpu", "graphite-webgpu-simd"):
+        raise ValueError("unsupported Graphite variant")
+    simd = variant == "graphite-webgpu-simd"
+    if simd and not emcc:
+        raise ValueError("Graphite SIMD verification needs emcc for object inspection")
+    directory = f"build/wasm-{variant}/lib/Release/"
+    metadata_path = f"build/wasm-{variant}/metadata.json"
     problems = []
+    if archive.name.startswith("skia-build-") and cell_for_archive(archive.name)["variant"] != variant:
+        problems.append("archive name does not match the requested Graphite variant")
     data = json.loads(metadata.read_text(encoding="utf-8"))
     if data.get("backend") != "graphite-webgpu" or data.get("patched") is not True:
         problems.append("metadata does not describe a patched Graphite WebGPU slice")
     args = data.get("gn_args", {})
+    effective = parse_gn_args(args.get("effective_text", ""))
+    if (data.get("variant", "graphite-webgpu") != variant
+            or effective.get("variant", "graphite-webgpu") != variant
+            or effective.get("skia_wasm_simd", False) is not simd
+            or args.get("skia_wasm_simd", False) is not simd
+            or ("-msimd128" in data.get("compile_flags", [])) != simd):
+        problems.append("metadata does not match the requested Graphite SIMD mode")
     for key, expected in (("skia_enable_graphite", True), ("skia_enable_ganesh", False),
                           ("skia_use_webgpu", True), ("skia_use_webgl", False), ("skia_use_gl", False)):
         if args.get(key) != expected:
@@ -117,12 +144,17 @@ def verify(archive: Path, metadata: Path) -> list[str]:
     patch_entries = data.get("patches", [])
     with zipfile.ZipFile(archive) as bundle:
         names = bundle.namelist()
-        metadata_entries = [name for name in names if name == METADATA_PATH]
+        if any(name.startswith("build/wasm-") and not name.startswith(f"build/wasm-{variant}/")
+               for name in names):
+            problems.append("archive contains files for another Wasm variant")
+        if any(name.endswith(".a") and name not in {directory + lib for lib in PROMISED} for name in names):
+            problems.append("archive contains a library outside the promised set")
+        metadata_entries = [name for name in names if name == metadata_path]
         if len(metadata_entries) != 1:
-            problems.append(f"archive must contain exactly one packaged metadata file at {METADATA_PATH}")
+            problems.append(f"archive must contain exactly one packaged metadata file at {metadata_path}")
         else:
             try:
-                packaged = json.loads(bundle.read(METADATA_PATH))
+                packaged = json.loads(bundle.read(metadata_path))
             except (json.JSONDecodeError, UnicodeDecodeError) as error:
                 problems.append(f"packaged metadata is not valid JSON: {error}")
             else:
@@ -130,8 +162,8 @@ def verify(archive: Path, metadata: Path) -> list[str]:
                     problems.append("packaged metadata does not match the supplied metadata")
         if [entry.get("file") for entry in patch_entries] != list(PATCHES):
             problems.append("metadata must name exactly these Skia patches, in order: " + ", ".join(PATCHES))
-        for path in (*(LIBRARY_DIR + name for name in PROMISED), *(HEADER_DIR + name for name in HEADERS)):
-            if path not in names:
+        for path in (*(directory + name for name in PROMISED), *(HEADER_DIR + name for name in HEADERS)):
+            if names.count(path) != 1:
                 problems.append(f"archive does not contain {path}")
         for entry in patch_entries:
             patch_name = entry.get("file")
@@ -144,11 +176,11 @@ def verify(archive: Path, metadata: Path) -> list[str]:
                 actual = hashlib.sha256(bundle.read(candidates[0])).hexdigest()
                 if actual != expected_digest:
                     problems.append(f"archive patch digest does not match metadata: {patch_name}")
-    text = symbols(archive)
+    text = symbols(archive, emcc=emcc, simd=simd)
     missing = [name for name, pattern in REQUIRED.items() if not pattern.search(text)]
     if missing:
         problems.append("missing required symbols: " + ", ".join(missing))
-    problems += undefined_promises(text)
+    problems += undefined_promises(text, directory)
     found = [name for name, pattern in FORBIDDEN if pattern.search(text)]
     if found:
         problems.append("forbidden Ganesh/GL symbols: " + ", ".join(found))
@@ -159,8 +191,11 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("archive", type=Path)
     parser.add_argument("metadata", type=Path)
+    parser.add_argument("--variant", choices=("graphite-webgpu", "graphite-webgpu-simd"),
+                        default="graphite-webgpu")
+    parser.add_argument("--emcc")
     args = parser.parse_args()
-    problems = verify(args.archive, args.metadata)
+    problems = verify(args.archive, args.metadata, args.variant, args.emcc)
     for problem in problems:
         print(f"verify-wasm-graphite: {problem}")
     return bool(problems)

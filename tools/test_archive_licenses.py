@@ -10,6 +10,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 import warnings
 import zipfile
 from pathlib import Path
@@ -116,10 +117,10 @@ class ArchiveLicenseTest(unittest.TestCase):
         self.roots = {"source": self.src, "builder": self.builder, "toolchain": self.sdk,
                       "generated:wasm32": self.out}
 
-    def manifest(self):
+    def manifest(self, variant="graphite-webgpu"):
         graph = legal.BuildGraph(self.src, {"wasm32": self.out}, "ninja", builder_root=self.builder,
                                  toolchain_roots=[self.sdk])
-        cell = {"platform": "wasm", "variant": "graphite-webgpu", "configuration": "Release",
+        cell = {"platform": "wasm", "variant": variant, "configuration": "Release",
                 "architectures": ["wasm32"]}
         return legal.build_manifest(self.archive, graph, cell, expected_revisions=self.commits)
 
@@ -145,6 +146,31 @@ class ArchiveLicenseTest(unittest.TestCase):
     def index(self):
         with zipfile.ZipFile(self.archive) as bundle:
             return json.loads(bundle.read(licenses.INDEX))
+
+    def test_simd_licenses_are_separate_and_scalar_manifest_is_byte_stable(self):
+        with zipfile.ZipFile(self.archive) as z:
+            inputs = {key: z.read(key) for key in z.namelist()}
+        # The scalar writer used this fixed prefix before variant selection.
+        with patch.object(licenses, "license_dir", return_value="build/wasm-graphite-webgpu/licenses/"):
+            baseline = legal.canonical_bytes(self.packed())
+        scalar = self.archive
+        variant = "graphite-webgpu-simd"
+        self.archive = self.tmp / NAME.replace("graphite-webgpu", variant)
+        with zipfile.ZipFile(self.archive, "w") as z:
+            for key, data in inputs.items():
+                z.writestr(key.replace("graphite-webgpu", variant), data)
+        licenses.pack(self.archive, self.manifest(variant), self.roots)
+        manifest = self.manifest(variant)
+        self.assertEqual(manifest["gaps"], [])
+        self.assertEqual(licenses.check(self.archive, manifest, self.roots), [])
+        with zipfile.ZipFile(self.archive) as z:
+            self.assertIn("build/wasm-graphite-webgpu-simd/licenses/index.json", z.namelist())
+            self.assertNotIn(licenses.INDEX, z.namelist())
+        with zipfile.ZipFile(self.archive, "a") as z:
+            z.writestr(licenses.INDEX, b"{}")
+        self.assertTrue(any("wrong variant" in error for error in licenses.check(self.archive)))
+        self.archive = scalar
+        self.assertEqual(legal.canonical_bytes(self.manifest()), baseline)
 
     def test_packed_archive_has_an_exhaustive_manifest_and_passes(self):
         manifest = self.packed()

@@ -1,5 +1,7 @@
 import importlib.util
 import json
+import shutil
+import subprocess
 import tempfile
 import unittest
 import zipfile
@@ -183,6 +185,31 @@ class GraphiteVerifierTests(unittest.TestCase):
         build_skia = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(build_skia)
         self.assertEqual(set(verify_wasm_graphite.PROMISED), set(build_skia.LIBS["wasm"]))
+
+    @unittest.skipUnless(shutil.which("emcc") and shutil.which("emar"), "source emsdk_env.sh")
+    def test_graphite_checks_real_instructions_and_rejects_simd_tags_alone(self):
+        scalar = "int add(int a, int b) { return a+b; }"
+        vector = "typedef int v4 __attribute__((vector_size(16))); v4 add(v4 a, v4 b) { return a+b; }"
+        for source, flags, executes in ((scalar, [], False), (scalar, ["-msimd128"], False),
+                                        (vector, ["-msimd128"], True)):
+            with self.subTest(source=source, flags=flags), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "probe.c").write_text(source)
+                subprocess.run(["emcc", "-O2", *flags, "-c", "probe.c"], cwd=root, check=True)
+                subprocess.run(["emar", "rcs", "libskia.a", "probe.o"], cwd=root, check=True)
+                archive = root / "probe.zip"
+                with zipfile.ZipFile(archive, "w") as bundle:
+                    bundle.write(root / "libskia.a", verify_wasm_graphite.LIBRARY_DIR + "libskia.a")
+                if flags:
+                    with self.assertRaisesRegex(ValueError, "scalar Graphite archive"):
+                        verify_wasm_graphite.symbols(archive, emcc="emcc")
+                else:
+                    self.assertIn("T add", verify_wasm_graphite.symbols(archive, emcc="emcc"))
+                if executes:
+                    self.assertIn("T add", verify_wasm_graphite.symbols(archive, emcc="emcc", simd=True))
+                else:
+                    with self.assertRaisesRegex(ValueError, "SIMD instructions"):
+                        verify_wasm_graphite.symbols(archive, emcc="emcc", simd=True)
 
     def test_symbol_extraction_rejects_path_traversal(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -218,7 +218,7 @@ jobs:
                   cell for cell in cells
                   if cell.get("selector", cell["platform"]) in selectors
                   or (cell["platform"] in selectors and cell.get("selector") is None)
-                  or f"{cell['platform']}-{cell.get('arch', '')}" in selectors
+                  or (not cell.get("experimental") and f"{cell['platform']}-{cell.get('arch', '')}" in selectors)
                   or f"{cell['platform']}-{cell.get('arch', '')}-{cell['variant']}" in selectors
               ]
           if not selected:
@@ -587,7 +587,7 @@ jobs:
           fi
 
       - name: Add Graphite WebGPU provenance and patch
-        if: steps.check.outputs.should_build == 'true' && matrix.variant == 'graphite-webgpu' && !inputs.test_mode
+        if: steps.check.outputs.should_build == 'true' && (matrix.variant == 'graphite-webgpu' || matrix.variant == 'graphite-webgpu-simd') && !inputs.test_mode
         shell: bash
         run: |
           set -euo pipefail
@@ -605,14 +605,14 @@ jobs:
             --skia-commit "$SKIA_REVISION" --dawn-commit "$DAWN_REVISION" \
             --milestone "${{ needs.resolve-skia.outputs.milestone }}" \
             --emsdk-version "$emsdk_version" "${patch_args[@]}" \
-            --gn-args-file "$package_dir/gn_args.txt"
+            --gn-args-file "$package_dir/gn_args.txt" --variant "${{ matrix.variant }}"
           rm -f "${{ steps.archive.outputs.name }}.zip"
           zip -r "${{ steps.archive.outputs.name }}.zip" build/include "$package_dir"
 
       # The license texts come from a draft manifest of the zip so far, and go
       # in before anything verifies, links or records the archive.
       - name: Add license texts to the Graphite WebGPU archive
-        if: steps.check.outputs.should_build == 'true' && matrix.variant == 'graphite-webgpu' && !inputs.test_mode
+        if: steps.check.outputs.should_build == 'true' && (matrix.variant == 'graphite-webgpu' || matrix.variant == 'graphite-webgpu-simd') && !inputs.test_mode
         shell: bash
         env:
           CONFIG: ${{ matrix.config || 'Release' }}
@@ -636,7 +636,7 @@ jobs:
             --toolchain-root "$source_root/third_party/externals/emsdk/upstream"
 
       - name: Build Graphite WebGPU C++ smoke consumer
-        if: steps.check.outputs.should_build == 'true' && matrix.variant == 'graphite-webgpu' && !inputs.test_mode
+        if: steps.check.outputs.should_build == 'true' && (matrix.variant == 'graphite-webgpu' || matrix.variant == 'graphite-webgpu-simd') && !inputs.test_mode
         shell: bash
         run: |
           set -euo pipefail
@@ -644,25 +644,29 @@ jobs:
           emxx="$source_root/third_party/externals/emsdk/upstream/emscripten/em++"
           port="$source_root/third_party/dawn/skia_emdawnwebgpu.py"
           mapfile -t libs < <(find "build/${{ matrix.platform }}-${{ matrix.variant }}" -name '*.a' -print)
-          "$emxx" -std=c++20 -fexceptions -sSUPPORT_LONGJMP=emscripten -fno-rtti -pthread -Ibuild/include \
+          flags=()
+          if [[ "${{ matrix.variant }}" == graphite-webgpu-simd ]]; then flags+=(-msimd128); fi
+          "$emxx" "${flags[@]}" -std=c++20 -fexceptions -sSUPPORT_LONGJMP=emscripten -fno-rtti -pthread -Ibuild/include \
             -DSK_TRIVIAL_ABI='[[clang::trivial_abi]]' \
             example/main-wasm-graphite.cpp "${libs[@]}" \
             --use-port="$port" -sERROR_ON_UNDEFINED_SYMBOLS=1 \
             --emrun -sEXIT_RUNTIME=1 -o graphite-smoke.html
 
       - name: Verify Graphite WebGPU slice
-        if: steps.check.outputs.should_build == 'true' && matrix.variant == 'graphite-webgpu' && !inputs.test_mode
+        if: steps.check.outputs.should_build == 'true' && (matrix.variant == 'graphite-webgpu' || matrix.variant == 'graphite-webgpu-simd') && !inputs.test_mode
         shell: bash
         run: |
           python3 tools/verify_wasm_graphite.py \
             "${{ steps.archive.outputs.name }}.zip" \
-            "build/${{ matrix.platform }}-${{ matrix.variant }}/metadata.json"
+            "build/${{ matrix.platform }}-${{ matrix.variant }}/metadata.json" \
+            --variant "${{ matrix.variant }}" \
+            --emcc build/src/skia/third_party/externals/emsdk/upstream/emscripten/emcc
 
       # Link and run the same Skottie consumer from the packaged archive with
       # the Emscripten Skia pins, failing on any undefined symbol, and check
       # the binary carries SIMD128 only for the SIMD archive.
       - name: Link and run a Skottie consumer from the Wasm archive
-        if: steps.check.outputs.should_build == 'true' && matrix.platform == 'wasm' && matrix.variant != 'graphite-webgpu' && !inputs.test_mode
+        if: steps.check.outputs.should_build == 'true' && matrix.platform == 'wasm' && matrix.variant != 'graphite-webgpu' && matrix.variant != 'graphite-webgpu-simd' && !inputs.test_mode
         shell: bash
         run: |
           set -euo pipefail
@@ -718,7 +722,7 @@ jobs:
             --content-addressed-dir provenance-assets
 
       - name: Check the license texts in the Graphite WebGPU archive
-        if: steps.check.outputs.should_build == 'true' && matrix.variant == 'graphite-webgpu' && !inputs.test_mode
+        if: steps.check.outputs.should_build == 'true' && (matrix.variant == 'graphite-webgpu' || matrix.variant == 'graphite-webgpu-simd') && !inputs.test_mode
         shell: bash
         run: |
           python3 tools/archive_licenses.py check "${{ steps.archive.outputs.name }}.zip" \

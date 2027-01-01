@@ -97,7 +97,7 @@ def build_receipt(archive: Path, source_root: Path, out_dir: Path) -> dict:
 
     flags = compile_flags(out_dir)
     features = observed_features(archive)
-    simd = target["variant"] == "gpu-simd"
+    simd = target["variant"] in ("gpu-simd", "graphite-webgpu-simd")
     if ("-msimd128" in flags) != simd or ("simd128" in features) != simd:
         raise ValueError(f"{archive.name}: Ninja flags and archive features must agree on SIMD={simd}")
     return {

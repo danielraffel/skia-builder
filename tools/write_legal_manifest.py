@@ -572,10 +572,10 @@ def build_manifest(archive: Path, graph: BuildGraph, cell: dict[str, object],
             data = handle.read(info)
             row: dict[str, object] = {"name": info.filename, "sha256": apple_archive.sha256_bytes(data),
                                       "size": len(data)}
-            if info.filename == archive_licenses.INDEX:
+            if info.filename == archive_licenses.license_dir(archive) + "index.json":
                 row["kind"] = "builder-metadata"
                 row["licenses"] = graph.builder_license()
-            elif info.filename.startswith(archive_licenses.LICENSE_DIR):
+            elif info.filename.startswith(archive_licenses.license_dir(archive)):
                 row["kind"] = "license-text"
                 license_rows.append(row)
             elif data.startswith(apple_archive.AR_MAGIC) or apple_archive.slices(data)[0].data.startswith(

@@ -47,7 +47,9 @@ class WasmProvenanceTest(unittest.TestCase):
         pin = banner.split(") ", 1)[1].split()[0]
 
         for variant, stem in (("gpu", require_wasm_archives.SCALAR),
-                              ("gpu-simd", require_wasm_archives.SIMD)):
+                              ("gpu-simd", require_wasm_archives.SIMD),
+                              ("graphite-webgpu", "skia-build-wasm-wasm32-graphite-webgpu-release"),
+                              ("graphite-webgpu-simd", "skia-build-wasm-wasm32-graphite-webgpu-simd-release")):
             with self.subTest(variant=variant), tempfile.TemporaryDirectory() as tmp:
                 work = Path(tmp).resolve()
                 (work / "tools").symlink_to(REPO / "tools")
@@ -77,7 +79,7 @@ class WasmProvenanceTest(unittest.TestCase):
 
                 out = work / f"build/tmp/skia/wasm_Release_wasm32_{variant}"
                 out.mkdir(parents=True)
-                simd = variant == "gpu-simd"
+                simd = variant.endswith("-simd")
                 flags = "-pthread -msimd128" if simd else "-pthread"
                 (out / "toolchain.ninja").write_text(
                     f"rule cc\n  command = {upstream}/emscripten/emcc -nostdinc -I{upstream} "

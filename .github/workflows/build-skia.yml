@@ -209,6 +209,12 @@ jobs:
               # Experimental producer lanes are opt-in and never enter the
               # normal release matrix. They can be run explicitly by selector.
               selected = [cell for cell in cells if not cell.get("experimental", False)]
+              if milestone >= 161:
+                  simd = [cell for cell in selected if cell["platform"] == "wasm"
+                          and cell.get("arch") == "wasm32" and cell["variant"] == "graphite-webgpu-simd"
+                          and cell.get("config") == "Release"]
+                  if len(simd) != 1:
+                      raise SystemExit("Expected one wasm32 graphite-webgpu-simd release cell")
           else:
               selectors = {part.strip() for part in requested.split(",") if part.strip()}
               # A single cell can also be named <platform>-<arch> (for example
@@ -218,7 +224,8 @@ jobs:
                   cell for cell in cells
                   if cell.get("selector", cell["platform"]) in selectors
                   or (cell["platform"] in selectors and cell.get("selector") is None)
-                  or (not cell.get("experimental") and f"{cell['platform']}-{cell.get('arch', '')}" in selectors)
+                  or (not cell.get("experimental") and not cell.get("selector")
+                      and f"{cell['platform']}-{cell.get('arch', '')}" in selectors)
                   or f"{cell['platform']}-{cell.get('arch', '')}-{cell['variant']}" in selectors
               ]
           if not selected:
@@ -1094,12 +1101,14 @@ jobs:
             ls -la cells
             exit 1
           fi
-          # A full release of M160+ needs both Wasm archives; do not attest
-          # (and so never publish) a set that lacks one.
+          # Require the complete Wasm set before creating any attestations.
           if [ "$PLATFORMS" = all ] && [ "$TEST_MODE" != "true" ]; then
             required=(skia-build-wasm-wasm32-gpu-release)
             if [ "$MILESTONE" -ge 160 ]; then required+=(skia-build-wasm-wasm32-gpu-simd-release); fi
-            if [ "$MILESTONE" -ge 161 ]; then required+=(skia-build-wasm-wasm32-graphite-webgpu-release); fi
+            if [ "$MILESTONE" -ge 161 ]; then
+              required+=(skia-build-wasm-wasm32-graphite-webgpu-release
+                         skia-build-wasm-wasm32-graphite-webgpu-simd-release)
+            fi
             for name in "${required[@]}"; do
               if [ ! -f "cells/$name/$name.zip" ]; then
                 echo "::error::M$MILESTONE requires $name.zip, which this run did not build"
@@ -1132,7 +1141,7 @@ jobs:
             shopt -s nullglob
             if [[ "$name" == skia-build-wasm-* ]]; then
               for kind in legal-manifest emsdk-toolchain; do
-                records=("$cell"/provenance-assets/"$name.$kind".sha256-*.json)
+                records=("$cell/provenance-assets/$name.$kind.sha256-"*.json)
                 if [ "${#records[@]}" -ne 1 ] || [ ! -f "${records[0]}" ]; then
                   echo "::error::$name requires one $kind file"
                   exit 1
@@ -1549,15 +1558,22 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          archives=(./skia-build-wasm-wasm32-graphite-webgpu-release/*.zip)
-          # Milestones before 161 have no such archive; from 161 on exactly one must be here.
-          if [ "${#archives[@]}" -eq 0 ] && [ "$MILESTONE" -lt 161 ]; then exit 0; fi
-          if [ "${#archives[@]}" -ne 1 ]; then
-            echo "::error::expected one Graphite WebGPU archive, found ${#archives[@]}"
-            exit 1
-          fi
-          python3 src/tools/archive_licenses.py check "${archives[0]}" \
-            --manifest ./skia-build-wasm-wasm32-graphite-webgpu-release/provenance-assets/*.legal-manifest.sha256-*.json
+          [[ "$MILESTONE" =~ ^[0-9]+$ ]]
+          for variant in graphite-webgpu graphite-webgpu-simd; do
+            name="skia-build-wasm-wasm32-$variant-release"
+            archives=("./$name/"*.zip)
+            if [ "${#archives[@]}" -eq 0 ] && [ "$MILESTONE" -lt 161 ]; then continue; fi
+            if [ "${#archives[@]}" -ne 1 ] || [ "${archives[0]}" != "./$name/$name.zip" ]; then
+              echo "::error::expected exactly $name.zip in $name"
+              exit 1
+            fi
+            manifests=("./$name/provenance-assets/$name".legal-manifest.sha256-*.json)
+            if [ "${#manifests[@]}" -ne 1 ]; then
+              echo "::error::expected one legal manifest for $name"
+              exit 1
+            fi
+            python3 src/tools/archive_licenses.py check "${archives[0]}" --manifest "${manifests[0]}"
+          done
 
       - name: Require a signature for every archive
         if: ${{ !inputs.test_mode }}
@@ -1600,6 +1616,7 @@ jobs:
             ./skia-build-wasm-wasm32-gpu-release/skia-build-wasm-wasm32-gpu-release.zip
             ./skia-build-wasm-wasm32-gpu-simd-release/skia-build-wasm-wasm32-gpu-simd-release.zip
             ./skia-build-wasm-wasm32-graphite-webgpu-release/skia-build-wasm-wasm32-graphite-webgpu-release.zip
+            ./skia-build-wasm-wasm32-graphite-webgpu-simd-release/skia-build-wasm-wasm32-graphite-webgpu-simd-release.zip
             ./skia-build-android-arm64-v8a-gpu-release/skia-build-android-arm64-v8a-gpu-release.zip
             ./skia-build-android-x86_64-gpu-release/skia-build-android-x86_64-gpu-release.zip
             ./Skia.xcframework/Skia.xcframework.zip
@@ -1616,10 +1633,10 @@ jobs:
               while IFS= read -r file; do files+=("$file"); done < <(compgen -G "$pattern" || true)
             fi
           done <<< "$RELEASE_FILES"
-          python3 src/tools/release_downloads.py "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" \
-            "$RELEASE_TAG" "$GITHUB_SHA" "${files[@]}" > release-notes.md
           [[ "$SKIA_RELEASE" =~ ^chrome/m([0-9]+)$ ]]
           milestone="${BASH_REMATCH[1]}"
+          python3 src/tools/release_downloads.py --milestone "$milestone" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" \
+            "$RELEASE_TAG" "$GITHUB_SHA" "${files[@]}" > release-notes.md
           cat >> release-notes.md <<EOF
 
           ## Related releases

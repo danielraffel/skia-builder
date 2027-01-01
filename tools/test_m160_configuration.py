@@ -268,7 +268,8 @@ class WorkflowConfigurationTests(unittest.TestCase):
         selector = next(step["run"] for step in workflow["jobs"]["select-matrix"]["steps"]
                         if step.get("id") == "select")
         selections = {}
-        for milestone, platforms in (("158", "all"), ("160", "all"), ("160", "wasm"),
+        for milestone, platforms in (("158", "all"), ("159", "all"), ("160", "all"),
+                                     ("160", "wasm"), ("162", "all"),
                                      ("161", "wasm-wasm32-graphite-webgpu"),
                                      ("161", "all"), ("161", "wasm"), ("161", "wasm-wasm32"),
                                      ("161", "wasm-wasm32-graphite-webgpu-simd")):
@@ -283,20 +284,24 @@ class WorkflowConfigurationTests(unittest.TestCase):
                 selections[milestone, platforms] = {archive_name(cell) for cell in cells}
         scalar = "skia-build-wasm-wasm32-gpu-release"
         simd = "skia-build-wasm-wasm32-gpu-simd-release"
-        self.assertIn(scalar, selections["158", "all"])
+        self.assertEqual({n for n in selections["158", "all"] if n.startswith("skia-build-wasm-")}, {scalar})
+        self.assertEqual(selections["159", "all"], selections["158", "all"])
         self.assertEqual(selections["160", "all"], selections["158", "all"] | {simd})
         self.assertEqual(selections["160", "wasm"], {scalar, simd})
         self.assertEqual(selections["161", "wasm-wasm32-graphite-webgpu"],
                          {"skia-build-wasm-wasm32-graphite-webgpu-release"})
-        experimental = "skia-build-wasm-wasm32-graphite-webgpu-simd-release"
-        for generic in ("all", "wasm", "wasm-wasm32"):
-            self.assertNotIn(experimental, selections["161", generic])
-        self.assertEqual(selections["161", "wasm-wasm32-graphite-webgpu-simd"], {experimental})
+        graphite = "skia-build-wasm-wasm32-graphite-webgpu-release"
+        vector = "skia-build-wasm-wasm32-graphite-webgpu-simd-release"
+        self.assertEqual(selections["161", "all"], selections["160", "all"] | {graphite, vector})
+        self.assertEqual(selections["162", "all"], selections["161", "all"])
+        for generic in ("wasm", "wasm-wasm32"):
+            self.assertEqual(selections["161", generic], {scalar, simd, graphite})
+        self.assertEqual(selections["161", "wasm-wasm32-graphite-webgpu-simd"], {vector})
         files = find_release_files_block(workflow).splitlines()
         self.assertIn("./skia-build-*/provenance-assets/*.json", files)
         self.assertIn("./skia-build-*-attestation/*.sigstore.json", files)
-        for name in (scalar, simd):
-            self.assertIn(f"./{name}/{name}.zip", files)
+        for name in (scalar, simd, graphite, vector):
+            self.assertEqual(files.count(f"./{name}/{name}.zip"), 1)
 
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
@@ -313,6 +318,26 @@ class WorkflowConfigurationTests(unittest.TestCase):
             self.assertEqual(set((work / "cells.txt").read_text().split()), {scalar, simd})
             subjects = (work / "subjects.sha256").read_text().splitlines()
             self.assertEqual({name: digest for digest, name in map(str.split, subjects)}, subjects_by_cell)
+
+    def test_full_matrix_refuses_a_missing_or_duplicate_graphite_simd_cell(self):
+        workflow = yaml.safe_load(WORKFLOW.read_text())
+        selector = next(step["run"] for step in workflow["jobs"]["select-matrix"]["steps"]
+                        if step.get("id") == "select")
+        cells = json.loads((WORKFLOW.parents[2] / "tools/skia_matrix.json").read_text())
+        vector, = [c for c in cells if c["variant"] == "graphite-webgpu-simd"]
+        for count in (0, 1, 2):
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "tools").mkdir()
+                staged = [c for c in cells if c != vector] + [vector] * count
+                (root / "tools/skia_matrix.json").write_text(json.dumps(staged))
+                result = subprocess.run(
+                    ["bash", "-e", "-c", selector], cwd=root, capture_output=True, text=True,
+                    env={**os.environ, "MILESTONE": "161", "PLATFORMS": "all",
+                         "GITHUB_OUTPUT": str(root / "out")})
+                self.assertEqual(result.returncode == 0, count == 1, result.stderr)
+                if count != 1:
+                    self.assertIn("graphite-webgpu-simd", result.stderr)
 
 
 def stage_wasm_cell(cell, name):
@@ -345,6 +370,7 @@ def write_bundle(directory, name, subjects):
 class WasmPublicationGateTests(unittest.TestCase):
     NAMES = (require_wasm_archives.SCALAR, require_wasm_archives.SIMD)
     GRAPHITE = require_wasm_archives.GRAPHITE
+    GRAPHITE_SIMD = "skia-build-wasm-wasm32-graphite-webgpu-simd-release"
 
     def stage(self, root, names, bundles):
         attestation = root / "att"
@@ -369,17 +395,55 @@ class WasmPublicationGateTests(unittest.TestCase):
                 attestation = self.stage(root, names, bundles)
                 self.assertEqual(not self.run_gate(160, root, attestation), ok)
 
-    def test_m161_requires_graphite_archive_and_bundle(self):
-        names = self.NAMES + (self.GRAPHITE,)
-        for staged, bundles, ok in (
-            (names, names, True),
-            (self.NAMES, self.NAMES, False),
-            (names, self.NAMES, False),
-        ):
-            with self.subTest(staged=staged, bundles=bundles), tempfile.TemporaryDirectory() as tmp:
+    def test_m161_requires_both_graphite_archives_and_bundles(self):
+        names = self.NAMES + (self.GRAPHITE, self.GRAPHITE_SIMD)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            attestation = self.stage(root, names, names)
+            self.assertEqual(self.run_gate(161, root, attestation), [])
+            for name in names:
+                archive = root / name / f"{name}.zip"
+                bundle, = attestation.glob(f"{name}.*")
+                for path in [archive, bundle, *(root / name / "provenance-assets").iterdir()]:
+                    with self.subTest(missing=path.name):
+                        held = path.rename(root / "held")
+                        errors = self.run_gate(161, root, attestation)
+                        self.assertTrue(any(name in error for error in errors), errors)
+                        self.assertEqual(bool(self.run_gate(161, root, None)), path == archive)
+                        held.rename(path)
+
+    def test_m161_refuses_scalar_bytes_in_the_graphite_simd_slot(self):
+        names = self.NAMES + (self.GRAPHITE, self.GRAPHITE_SIMD)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            attestation = self.stage(root, names, names)
+            scalar = root / self.GRAPHITE / f"{self.GRAPHITE}.zip"
+            vector = root / self.GRAPHITE_SIMD / f"{self.GRAPHITE_SIMD}.zip"
+            vector.write_bytes(scalar.read_bytes())
+            errors = self.run_gate(161, root, attestation)
+            self.assertTrue(any(vector.name in error for error in errors), errors)
+
+    def test_attestation_requires_the_four_wasm_archives_at_m161(self):
+        names = self.NAMES + (self.GRAPHITE, self.GRAPHITE_SIMD)
+        for missing in (None, *names):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                attestation = self.stage(root, staged, bundles)
-                self.assertEqual(not self.run_gate(161, root, attestation), ok)
+                expected = {}
+                for name in names:
+                    if name != missing:
+                        expected.update(stage_wasm_cell(root / "cells" / name, name))
+                result = subprocess.run(
+                    ["bash", "-e", "-c", listing_script("attest-native")], cwd=root,
+                    text=True, capture_output=True,
+                    env={**os.environ, "TEST_MODE": "false", "MILESTONE": "161", "PLATFORMS": "all",
+                         "GITHUB_OUTPUT": str(root / "output"), "GITHUB_STEP_SUMMARY": str(root / "summary")})
+                if missing:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"M161 requires {missing}.zip", result.stdout)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    subjects = (root / "subjects.sha256").read_text().splitlines()
+                    self.assertEqual({n: d for d, n in map(str.split, subjects)}, expected)
 
     def test_a_bundle_for_other_bytes_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -434,6 +498,7 @@ class WasmPublicationGateTests(unittest.TestCase):
             root = Path(tmp)
             attestation = self.stage(root, self.NAMES[:1], self.NAMES[:1])
             self.assertEqual(self.run_gate(158, root, attestation), [])
+            self.assertEqual(self.run_gate(159, root, attestation), [])
             self.assertTrue(self.run_gate(160, root, attestation))
 
     def test_workflow_gates_attest_and_release_on_the_wasm_set(self):

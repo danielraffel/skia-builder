@@ -584,33 +584,44 @@ class WorkflowTest(unittest.TestCase):
         jobs = yaml.safe_load((REPO / ".github/workflows/build-skia.yml").read_text())["jobs"]
         script = next(step for step in jobs["create-release"]["steps"]
                       if step.get("name") == "Require license texts in the Graphite WebGPU archive")["run"]
-        name = "skia-build-wasm-wasm32-graphite-webgpu-release"
+        scalar = "skia-build-wasm-wasm32-graphite-webgpu-release"
+        vector = "skia-build-wasm-wasm32-graphite-webgpu-simd-release"
 
-        def run(milestone, archives=1, manifests=1):
-            """The step in a folder with these files; the checker only records its arguments."""
+        def run(milestone, names, broken=None, archives=1, manifests=1):
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                (root / name / "provenance-assets").mkdir(parents=True)
-                for n in range(archives):
-                    (root / name / f"a{n}.zip").touch()
-                for n in range(manifests):
-                    (root / name / "provenance-assets" / f"a.legal-manifest.sha256-{n}.json").touch()
+                for name in names:
+                    records = root / name / "provenance-assets"
+                    records.mkdir(parents=True)
+                    for n in range(archives if name == broken else 1):
+                        (root / name / (f"{name}.zip" if n == 0 else "extra.zip")).touch()
+                    for n in range(manifests if name == broken else 1):
+                        (records / f"{name}.legal-manifest.sha256-{n}.json").touch()
                 (root / "src/tools").mkdir(parents=True)
                 (root / "src/tools/archive_licenses.py").write_text(
-                    "import argparse\np = argparse.ArgumentParser()\np.add_argument('command')\n"
-                    "p.add_argument('archive')\np.add_argument('--manifest')\np.parse_args()\nprint('checked')\n")
+                    "from pathlib import Path\nimport sys\n"
+                    "_, cmd, archive, flag, manifest = sys.argv\n"
+                    "name = Path(archive).stem\n"
+                    "assert (cmd, flag) == ('check', '--manifest')\n"
+                    "assert Path(archive).is_file() and Path(manifest).is_file()\n"
+                    "assert Path(manifest).name == name + '.legal-manifest.sha256-0.json'\n"
+                    "print(name)\n")
                 done = subprocess.run(["bash", "-c", script], cwd=root, capture_output=True, text=True,
                                       env={**os.environ, "MILESTONE": milestone})
-                return done.returncode == 0, "checked" in done.stdout
+                return done.returncode, done.stdout.splitlines()
 
-        self.assertEqual(run("161"), (True, True))
-        self.assertEqual(run("161", archives=0), (False, False))
-        self.assertEqual(run("161", archives=2), (False, False))
-        self.assertEqual(run("161", manifests=0), (False, False))
-        self.assertEqual(run("161", manifests=2), (False, False))
-        self.assertEqual(run("", archives=0), (False, False))
-        self.assertEqual(run("160", archives=0), (True, False))
-        self.assertEqual(run("160"), (True, True))
+        names = [scalar, vector]
+        self.assertEqual(run("161", names), (0, names))
+        for broken in names:
+            for field in ("archives", "manifests"):
+                for count in (0, 2):
+                    with self.subTest(broken=broken, field=field, count=count):
+                        rc, output = run("161", names, broken, **{field: count})
+                        self.assertNotEqual(rc, 0)
+                        self.assertNotIn(broken, output)
+        self.assertNotEqual(run("", [])[0], 0)
+        self.assertEqual(run("160", []), (0, []))
+        self.assertEqual(run("160", [scalar]), (0, [scalar]))
 
 
 if __name__ == "__main__":

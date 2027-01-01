@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 from urllib.parse import quote
 
+from require_wasm_archives import required_archives
+
 
 TARGETS = {
     "mac-arm64-gpu-release": ("macOS", "Apple Silicon"),
@@ -40,11 +42,23 @@ ADDITIONAL_TARGETS = {
         "Browser · Graphite with WebGPU",
         "For an app that uses Skia’s Graphite renderer through Dawn. Requires WebGPU in the browser.",
     ),
+    "wasm-wasm32-graphite-webgpu-simd-release": (
+        "Browser · Graphite with WebGPU and SIMD",
+        "Requires both WebGPU and Wasm SIMD support in the browser.",
+    ),
 }
 
 
-def render(server, repo, tag, revision, files):
+def render(server, repo, tag, revision, files, *, milestone=None):
     assets = {path.name for path in files}
+    # Check the actual publication list after shell glob expansion. A staged
+    # and attested archive can still be left out of the upload patterns.
+    if milestone is not None:
+        for stem in required_archives(milestone):
+            if f"{stem}.zip" not in assets:
+                raise ValueError(f"M{milestone} release list lacks {stem}.zip")
+            if stem.removeprefix("skia-build-") not in ADDITIONAL_TARGETS:
+                raise ValueError(f"No download row for {stem}.zip")
     project = f"{server}/{repo}"
     base = f"{project}/releases/download/{quote(tag)}"
 
@@ -136,10 +150,15 @@ def render(server, repo, tag, revision, files):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--milestone", type=int, required=True)
     parser.add_argument("server")
     parser.add_argument("repo")
     parser.add_argument("tag")
     parser.add_argument("revision")
     parser.add_argument("files", nargs="+", type=Path)
     args = parser.parse_args()
-    print(render(args.server, args.repo, args.tag, args.revision, args.files), end="")
+    try:
+        print(render(args.server, args.repo, args.tag, args.revision, args.files,
+                     milestone=args.milestone), end="")
+    except ValueError as error:
+        parser.error(str(error))

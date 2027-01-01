@@ -13,7 +13,7 @@
   {"os": "ubuntu-latest", "platform": "wasm", "variant": "gpu", "arch": "wasm32", "config": "Release"},
   {"os": "ubuntu-latest", "platform": "wasm", "variant": "gpu-simd", "arch": "wasm32", "config": "Release", "min_milestone": 160},
   {"os": "ubuntu-latest", "platform": "wasm", "variant": "graphite-webgpu", "arch": "wasm32", "config": "Release", "min_milestone": 161},
-  {"os": "ubuntu-latest", "platform": "wasm", "variant": "graphite-webgpu-simd", "selector": "wasm-wasm32-graphite-webgpu-simd", "experimental": true, "arch": "wasm32", "config": "Release", "min_milestone": 161},
+  {"os": "ubuntu-latest", "platform": "wasm", "variant": "graphite-webgpu-simd", "selector": "wasm-wasm32-graphite-webgpu-simd", "arch": "wasm32", "config": "Release", "min_milestone": 161},
   {"os": "ubuntu-24.04-arm", "platform": "linux", "variant": "gpu", "arch": "arm64"},
   {"os": "ubuntu-24.04", "platform": "android", "variant": "gpu", "arch": "arm64-v8a", "config": "Release"},
   {"os": "ubuntu-24.04", "platform": "android", "variant": "gpu", "arch": "x86_64", "config": "Release"}

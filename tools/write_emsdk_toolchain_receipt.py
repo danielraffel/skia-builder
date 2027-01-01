@@ -44,8 +44,20 @@ def pinned_version(source_root: Path) -> str:
 
 
 def compile_flags(out_dir: Path) -> list[str]:
-    database = json.loads(run_tool(["ninja", "-t", "compdb", "cc", "cxx"], out_dir))
-    flags = {flag for row in database for flag in shlex.split(row["command"]) if WASM_FLAGS.match(flag)}
+    database = json.loads(run_tool(["ninja", "-t", "compdb", "-x", "cc", "cxx"], out_dir))
+    if not database:
+        raise ValueError("no Wasm compile commands")
+    flags = set()
+    for row in database:
+        args = shlex.split(row["command"])
+        # Standalone Skia sets these two defaults itself. No additional
+        # visibility policy or native unwind flags belong in Wasm commands.
+        visibility = [a for a in args if a.startswith(("-fvisibility", "-fno-visibility"))]
+        if (any("unwind-tables" in a for a in args)
+                or set(visibility) - {"-fvisibility=hidden", "-fvisibility-inlines-hidden"}
+                or len(visibility) != len(set(visibility))):
+            raise ValueError(f"unexpected native flags in Wasm command for {row['file']}")
+        flags.update(a for a in args if WASM_FLAGS.match(a))
     return sorted(flags)
 
 

@@ -274,8 +274,8 @@ def get_visionos_settings(target_cpu, is_simulator=False):
   # Add target triple flags to ensure correct platform metadata in object files
   # This is critical - without it, object files get iOS platform metadata instead of visionOS
   # Include -w to suppress warnings (normally added elsewhere, but we're overriding FLAGS)
-  visionos_cfgs.append(f"-DCMAKE_C_FLAGS=-w -target arm64-apple-xros1.0{target_suffix}")
-  visionos_cfgs.append(f"-DCMAKE_CXX_FLAGS=-w -target arm64-apple-xros1.0{target_suffix}")
+  visionos_cfgs.append(f"-DCMAKE_C_FLAGS=-w -funwind-tables -target arm64-apple-xros1.0{target_suffix}")
+  visionos_cfgs.append(f"-DCMAKE_CXX_FLAGS=-w -funwind-tables -target arm64-apple-xros1.0{target_suffix}")
   visionos_cfgs.append(f"-DCMAKE_ASM_FLAGS=-target arm64-apple-xros1.0{target_suffix}")
 
   # Cross-compilation hints for pthreads (built-in on visionOS)

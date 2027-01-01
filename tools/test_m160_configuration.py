@@ -47,6 +47,9 @@ class BuildConfigurationTests(unittest.TestCase):
         for platform, variant, milestone in cases:
             with self.subTest(platform=platform, variant=variant, milestone=milestone), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
+                dawn = root / "third_party/dawn/BUILD.gn"
+                dawn.parent.mkdir(parents=True)
+                dawn.write_text('  args = [\n    "--build_dir=cmake_dawn",\n  ]\n')
                 version = root / "include/core/SkMilestone.h"
                 version.parent.mkdir(parents=True)
                 version.write_text(f"#define SK_MILESTONE {milestone}\n")
@@ -60,6 +63,8 @@ class BuildConfigurationTests(unittest.TestCase):
                     argv += ["-archs", "arm64"]
 
                 def check_compile_config(arch):
+                    self.assertEqual("--cxx_flags=-funwind-tables" in dawn.read_text(),
+                                     platform in ("mac", "ios", "visionos", "linux") and variant == "gpu")
                     self.assertEqual(
                         "#define SK_ENABLE_YUVA_PACKED_422" in header.read_text(),
                         milestone == 160,

@@ -29,6 +29,27 @@ def pin_checkout(repo: Path) -> str:
 
 
 class WasmProvenanceTest(unittest.TestCase):
+    def test_no_native_flags_in_any_wasm_variant(self):
+        for variant in ("gpu", "gpu-simd", "graphite-webgpu", "graphite-webgpu-simd"):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                args = "-fvisibility=hidden -fvisibility-inlines-hidden"
+                if variant.startswith("graphite"):
+                    args += " -fexceptions -sSUPPORT_LONGJMP=emscripten -fno-rtti"
+                if variant.endswith("-simd"):
+                    args += " -msimd128"
+                for added in ("", "-funwind-tables", "-fasynchronous-unwind-tables",
+                              "-fvisibility=protected", "-fvisibility=hidden"):
+                    (root / "build.ninja").write_text(
+                        f"rule cxx\n  command = em++ {args} {added} -c $in -o $out\n"
+                        "build probe.o: cxx probe.cpp\n")
+                    if added:
+                        with self.assertRaisesRegex(ValueError, "native flags"):
+                            emsdk_receipt.compile_flags(root)
+                    else:
+                        flags = emsdk_receipt.compile_flags(root)
+                        self.assertEqual("-msimd128" in flags, variant.endswith("-simd"))
+
     @unittest.skipUnless(EMSDK or os.environ.get("WASM_TESTS_REQUIRE_EMCC"), "source emsdk_env.sh")
     def test_workflow_writes_and_proves_both_rows(self):
         self.assertIsNotNone(EMSDK, "source emsdk_env.sh before running the Wasm provenance test")

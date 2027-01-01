@@ -574,8 +574,28 @@ def android_prefix_maps(ndk: str, *, summary=False) -> list[str]:
     return flags
 
 
+# Native consumers can throw through libc++ instantiations supplied by these
+# archives even when Skia and Dawn themselves disable C++ exceptions.
+UNWIND_PLATFORMS = {"mac", "ios", "visionos", "linux"}
+
+
+def enable_dawn_unwind(build_gn: Path):
+    # Dawn's CMake sub-build does not inherit GN extra_cflags. Restrict the
+    # change to its target action (not host Tint, MSVC or Emscripten).
+    anchor = '    "--build_dir=cmake_dawn",\n  ]'
+    replacement = anchor + """
+  if (is_mac || is_ios || is_linux) {
+    args += [ "--cxx_flags=-funwind-tables" ]
+  }"""
+    source = build_gn.read_text()
+    if source.count(anchor) != 1:
+        raise ValueError("Cannot locate unique Dawn CMake action")
+    if replacement not in source:
+        build_gn.write_text(source.replace(anchor, replacement))
+
+
 def android_gn_args(arch: str, ndk: str, *, summary=False) -> str:
-    flags = android_prefix_maps(ndk, summary=summary)
+    flags = android_prefix_maps(ndk, summary=summary) + ["-funwind-tables"]
     args = ANDROID_GN_ARGS.format(cpu=ANDROID_ABI_CPU[arch], ndk=ndk)
     return args + f"extra_cflags = {json.dumps(flags)}\n"
 
@@ -587,9 +607,9 @@ def forward_android_dawn_flags(build_gn: Path, ndk: str):
     args += [
       "--android_ndk_path=" + ndk,'''
     # Skia declares extra_cflags in gn/skia/BUILD.gn, outside Dawn's scope.
-    # Give the Android action the same maps as literal arguments.
+    # Give the Android action the same maps and unwind flag as literal arguments.
     entries = "".join(f'      {json.dumps("--cxx_flags=" + flag)},\n'
-                      for flag in android_prefix_maps(ndk))
+                      for flag in android_prefix_maps(ndk) + ["-funwind-tables"])
     replacement = anchor.replace('      "--android_ndk_path="', entries + '      "--android_ndk_path="')
     source = build_gn.read_text()
     if source.count(replacement) == 1 and anchor not in source:
@@ -867,6 +887,7 @@ skia_use_metal = false
             os.environ["MACOSX_DEPLOYMENT_TARGET"] = MAC_MIN_VERSION
             gn_args += f'target_cpu = "{arch}"\n'
             gn_args += f'''extra_cflags = [
+        "-funwind-tables",
         "-target", "{arch}-apple-macos{MAC_MIN_VERSION}"
     ]
     extra_asmflags = [
@@ -893,6 +914,7 @@ skia_use_metal = false
                 sdk_path = sdk_result.stdout.strip()
                 colored_print(f"Using iOS Simulator SDK: {sdk_path}", Colors.OKBLUE)
                 gn_args += f'''extra_cflags = [
+        "-funwind-tables",
         "-target", "{arch}-apple-ios{IOS_MIN_VERSION}-simulator",
         "-isysroot", "{sdk_path}",
         "-I../../../src/skia/third_party/externals/expat/lib"
@@ -907,6 +929,7 @@ skia_use_metal = false
                 sdk_path = sdk_result.stdout.strip()
                 colored_print(f"Using iOS Device SDK: {sdk_path}", Colors.OKBLUE)
                 gn_args += f'''extra_cflags = [
+        "-funwind-tables",
         "-target", "{arch}-apple-ios{IOS_MIN_VERSION}",
         "-isysroot", "{sdk_path}",
         "-I../../../src/skia/third_party/externals/expat/lib"
@@ -935,6 +958,7 @@ skia_use_metal = false
             # Add extra_cflags and extra_asmflags with target and sysroot to override iOS defaults
             # extra_asmflags is needed for ICU data file (icudtl_dat.o) to get correct platform metadata
             gn_args += f'''extra_cflags = [
+        "-funwind-tables",
         "-target", "arm64-apple-xros{VISIONOS_MIN_VERSION}{target_suffix}",
         "-isysroot", "{sdk_path}",
         "-I../../../src/skia/third_party/externals/expat/lib"
@@ -991,6 +1015,7 @@ skia_use_metal = false
             # false.  ARM64EC must use the MSVC cl.exe toolchain so the Dawn
             # archive and the provenance receipt describe the same producer.
         elif self.platform == "linux":
+            gn_args += 'extra_cflags = ["-funwind-tables"]\n'
             gn_args += f"target_cpu = \"{'arm64' if arch == 'arm64' else 'x64'}\"\n"
         elif self.platform == "wasm":
             gn_args += "target_cpu = \"wasm\"\n"
@@ -1591,6 +1616,8 @@ skia_use_vulkan = false
                 *( ["extra_arflags = [\"/machine:ARM64EC\"]"]
                   if arch == "arm64ec" else []),
             ]) + "\n"
+        if self.platform in UNWIND_PLATFORMS:
+            gn_args += '\nextra_cflags = ["-funwind-tables"]\n'
         # Remove leading whitespace from each line while preserving structure
         lines = [line.strip() for line in gn_args.strip().splitlines()]
         return '\n'.join(line for line in lines if line)
@@ -1737,6 +1764,8 @@ skia_use_vulkan = false
 
         self.sync_deps()
         self.apply_patches()
+        if self.platform in UNWIND_PLATFORMS and self.variant == "gpu":
+            enable_dawn_unwind(SKIA_SRC_DIR / "third_party/dawn/BUILD.gn")
 
         if "universal" in self.archs or self.xcframework:
             self.archs = ["x86_64", "arm64"]

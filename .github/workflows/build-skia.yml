@@ -619,6 +619,10 @@ jobs:
             zip -r "$ARCHIVE" "${PACKAGE_PATHS[@]}"
           fi
 
+      - name: Check linked macOS string unwind tables
+        if: steps.check.outputs.should_build == 'true' && matrix.platform == 'mac' && matrix.variant == 'gpu' && !inputs.test_mode
+        run: python3 tools/check_mac_unwind.py "${{ steps.archive.outputs.name }}.zip"
+
       - name: Add Graphite WebGPU provenance and patch
         if: steps.check.outputs.should_build == 'true' && (matrix.variant == 'graphite-webgpu' || matrix.variant == 'graphite-webgpu-simd') && !inputs.test_mode
         shell: bash

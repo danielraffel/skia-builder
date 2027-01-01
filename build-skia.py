@@ -37,6 +37,7 @@ SOFTWARE.
 """
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -161,7 +162,7 @@ LIBS = {
 
 # Android GN args, taken from Pulp's tools/build-skia-android.sh (Graphite on
 # Dawn/Vulkan), so the archive matches the one Pulp's Android CI is tested
-# against. Only target_cpu and ndk are filled in per cell. Android does NOT use
+# against. Fill in target_cpu, ndk and path maps per cell. Android does NOT use
 # BASIC_GN_ARGS / RELEASE_GN_ARGS / the platform tables above.
 #
 # One line differs from Pulp's script: skia_use_partition_alloc = false. With
@@ -555,6 +556,42 @@ PLATFORM_GN_ARGS_CPU = {
     skia_use_partition_alloc = false
     """
 }
+
+def android_gn_args(arch: str, ndk: str, *, summary=False) -> str:
+    """Map both __FILE__ and debug paths, including Dawn's generated sources."""
+    flags = []
+    for path, label, destination in (
+        (SKIA_SRC_DIR, "$SKIA_SRC_DIR", "skia"),
+        (TMP_DIR, "$TMP_DIR", "out"),
+        (Path(ndk), "$ANDROID_NDK_HOME", "ndk"),
+    ):
+        roots = [label] if summary else sorted({str(path.absolute()), str(path.resolve())})
+        for root in roots:
+            for kind in ("file", "macro"):
+                flags.append(f"-f{kind}-prefix-map={root}={destination}")
+    args = ANDROID_GN_ARGS.format(cpu=ANDROID_ABI_CPU[arch], ndk=ndk)
+    return args + f"extra_cflags = {json.dumps(flags)}\n"
+
+
+def forward_android_dawn_flags(build_gn: Path):
+    # Dawn's build_dawn.py sets CMAKE_C_FLAGS and CMAKE_CXX_FLAGS explicitly
+    # from repeated --cxx_flags arguments. CFLAGS/CXXFLAGS alone have no effect.
+    anchor = '''  if (is_android) {
+    args += [
+      "--android_ndk_path=" + ndk,'''
+    replacement = '''  if (is_android) {
+    foreach(flag, filter_include(extra_cflags, [ "-ffile-prefix-map=*", "-fmacro-prefix-map=*" ])) {
+      args += [ "--cxx_flags=" + flag ]
+    }
+    args += [
+      "--android_ndk_path=" + ndk,'''
+    source = build_gn.read_text()
+    if source.count(replacement) == 1 and anchor not in source:
+        return
+    if source.count(anchor) != 1 or replacement in source:
+        raise ValueError("Cannot locate the unique Android Dawn CMake action")
+    build_gn.write_text(source.replace(anchor, replacement))
+
 
 class SkiaBuildScript:
     def __init__(self):
@@ -971,7 +1008,8 @@ skia_use_metal = false
             colored_print(f"ANDROID_NDK_HOME={ndk!r} is NDK {revision or 'unknown'}, "
                           f"expected {ANDROID_NDK_REVISION}", Colors.FAIL)
             sys.exit(1)
-        gn_args = ANDROID_GN_ARGS.format(cpu=ANDROID_ABI_CPU[arch], ndk=ndk)
+        forward_android_dawn_flags(SKIA_SRC_DIR / "third_party/dawn/BUILD.gn")
+        gn_args = android_gn_args(arch, ndk)
         # ccache only speeds compiles up; it does not change the objects.
         if shutil.which("ccache"):
             gn_args += '\ncc_wrapper = "ccache"\n'
@@ -1498,7 +1536,7 @@ skia_use_metal = false
 
     def generate_gn_args_summary(self, arch: str):
         if self.platform == "android":
-            return ANDROID_GN_ARGS.format(cpu=ANDROID_ABI_CPU[arch], ndk="$ANDROID_NDK_HOME").strip()
+            return android_gn_args(arch, "$ANDROID_NDK_HOME", summary=True).strip()
         if self.variant == "cpu":
             gn_args = BASIC_GN_ARGS + PLATFORM_GN_ARGS_CPU[self.platform] + CPU_ONLY_GN_ARGS
         elif self.variant == "graphite-webgpu":

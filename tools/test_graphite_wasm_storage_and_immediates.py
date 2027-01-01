@@ -151,6 +151,20 @@ class PackageTests(unittest.TestCase):
                         "--patch", str(BASE), "--patch", str(FAST), "--gn-args-file", str(args)], check=True)
         return output
 
+    def test_metadata_tracks_the_graphite_exception_abi(self):
+        from write_graphite_metadata import graphite_compile_flags
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            metadata = json.loads(self.metadata(root).read_text())
+            self.assertEqual(metadata["compile_flags"],
+                             ["-sSUPPORT_LONGJMP=emscripten", "-fexceptions", "-fno-rtti"])
+            summary = (root / "gn_args.txt").read_text()
+            for old, new in (("-fexceptions", "-fno-exceptions"),
+                             ("SUPPORT_LONGJMP=emscripten", "SUPPORT_LONGJMP=wasm"),
+                             ("extra_cflags_cc", "missing_flags")):
+                with self.subTest(old=old), self.assertRaisesRegex(ValueError, "extra_cflags"):
+                    graphite_compile_flags(summary.replace(old, new))
+
     def test_metadata_names_both_patches_and_the_verifier_checks_both(self):
         with tempfile.TemporaryDirectory() as directory, \
                 mock.patch.object(verify_wasm_graphite, "symbols", return_value=COMPLETE_SYMBOLS):

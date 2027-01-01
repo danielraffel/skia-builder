@@ -198,6 +198,21 @@ class BuildConfigurationTests(unittest.TestCase):
                 # GN keeps the last assignment.
                 self.assertEqual(re.findall(rf"(?m)^{key} = (\S+)$", webgl)[-1], expected)
 
+    def test_graphite_exception_abi_matches_both_consumers(self):
+        script = build_skia.SkiaBuildScript()
+        script.platform, script.variant = "wasm", "graphite-webgpu"
+        with patch.object(build_skia.subprocess, "run") as run:
+            script.generate_gn_args("wasm32")
+        for args in (run.call_args.args[0][-1], script.generate_gn_args_summary("wasm32")):
+            self.assertIn('extra_cflags = ["-sSUPPORT_LONGJMP=emscripten"]', args)
+            self.assertIn('extra_cflags_cc = ["-fexceptions", "-fno-rtti"]', args)
+        smoke = WORKFLOW.read_text().split("- name: Build Graphite WebGPU C++ smoke consumer")[1]
+        picture = (WORKFLOW.parents[2] / "tools/build_graphite_picture.sh").read_text()
+        for command in (smoke.split("- name:", 1)[0], picture):
+            self.assertIn("-fexceptions", command)
+            self.assertIn("-sSUPPORT_LONGJMP=emscripten", command)
+            self.assertNotRegex(command, r"-f(no-|wasm-)exceptions|SUPPORT_LONGJMP=wasm")
+
     def test_emdawn_port_is_enabled_only_for_wasm_graphite(self):
         for platform, variant in (("wasm", "graphite-webgpu"), ("wasm", "gpu"),
                                   ("wasm", "gpu-simd"), ("linux", "gpu")):

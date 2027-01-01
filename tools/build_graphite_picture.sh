@@ -12,7 +12,7 @@ libs=()
 while IFS= read -r lib; do libs+=("$lib"); done < <(find "$1/build/wasm-graphite-webgpu" -name '*.a')
 python3 "$repo/tools/make_picture_assets.py" "$2/picture_assets.h"
 # NDEBUG matches the release library; the default 64 KB stack is small for SkSL.
-em++ -std=c++20 -O2 -DNDEBUG -fno-exceptions -fno-rtti -I"$1/build/include" -I"$2" \
+em++ -std=c++20 -O2 -DNDEBUG -fexceptions -sSUPPORT_LONGJMP=emscripten -fno-rtti -I"$1/build/include" -I"$2" \
   -DSK_TRIVIAL_ABI='[[clang::trivial_abi]]' \
   "$repo/example/main-wasm-graphite-picture.cpp" "${libs[@]}" \
   --use-port="$2/skia_emdawnwebgpu.py" -sERROR_ON_UNDEFINED_SYMBOLS=1 \

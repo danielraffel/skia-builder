@@ -58,6 +58,18 @@ def effective_graphite_args(text: str) -> dict[str, object]:
     return {key: values[key] for key in EXPECTED_GN_ARGS}
 
 
+def graphite_compile_flags(text: str) -> list[str]:
+    """Check the C codec jump mode and the additional C++ flags before recording them."""
+    result = []
+    for key, expected in (("extra_cflags", ["-sSUPPORT_LONGJMP=emscripten"]),
+                          ("extra_cflags_cc", ["-fexceptions", "-fno-rtti"])):
+        assignments = re.findall(rf"(?m)^[ \t]*{key}[ \t]*=[ \t]*(.*)$", text)
+        if len(assignments) != 1 or json.loads(assignments[0]) != expected:
+            raise ValueError(f"Graphite WebGPU requires {key} = {expected}")
+        result.extend(expected)
+    return result
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("output", type=Path)
@@ -72,6 +84,7 @@ def main() -> int:
     effective_args_text = args.gn_args_file.read_text(encoding="utf-8")
     try:
         effective_args = effective_graphite_args(effective_args_text)
+        compile_flags = graphite_compile_flags(effective_args_text)
     except ValueError as error:
         parser.error(str(error))
     payload = {
@@ -84,7 +97,7 @@ def main() -> int:
         "patched": True,
         "patches": [{"file": patch.name, "sha256": digest(patch)} for patch in args.patch],
         "gn_args": {**effective_args, "effective_text": effective_args_text},
-        "compile_flags": ["-fno-exceptions", "-fno-rtti"],
+        "compile_flags": compile_flags,
         "defines": ["__EMSCRIPTEN__"],
         "asyncify": False,
         "jspi": False,

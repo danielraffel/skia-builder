@@ -433,8 +433,8 @@ PLATFORM_GN_ARGS = {
     skia_enable_fontmgr_custom_directory = false
     skia_enable_fontmgr_custom_embedded = true
     skia_enable_fontmgr_custom_empty = true
-    extra_cflags = ["-fno-exceptions", "-fno-rtti"]
-    extra_cflags_cc = ["-fno-exceptions", "-fno-rtti"]
+    extra_cflags = ["-sSUPPORT_LONGJMP=emscripten"]
+    extra_cflags_cc = ["-fexceptions", "-fno-rtti"]
     """,
 
     # skia_use_partition_alloc: Skia's standalone clang build compiles raw_ptr

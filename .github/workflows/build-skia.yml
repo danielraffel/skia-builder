@@ -32,6 +32,12 @@ on:
         required: false
         type: string
         default: ''
+      expected_builder_sha:
+        description: Approved main commit for a published attested re-cut
+        type: string
+      expected_lock_sha256:
+        description: Approved base skia-release-lock.json SHA-256 for a published attested re-cut
+        type: string
       apple_xcode:
         description: 'Xcode version for Apple builds (for example 16.4); empty keeps the image default. Refuses to build if the image does not ship it.'
         required: false
@@ -123,6 +129,8 @@ jobs:
           SKIA_BRANCH: ${{ inputs.skia_branch || 'chrome/m152' }}
           RELEASE_TAG: ${{ inputs.release_tag }}
           RELEASE_REASON: ${{ inputs.release_reason }}
+          EXPECTED_BUILDER_SHA: ${{ inputs.expected_builder_sha }}
+          EXPECTED_LOCK_SHA256: ${{ inputs.expected_lock_sha256 }}
           TEST_MODE: ${{ inputs.test_mode }}
           GH_TOKEN: ${{ github.token }}
           SKIP_RELEASE: ${{ inputs.skip_release }}
@@ -153,16 +161,34 @@ jobs:
           python3 tools/release_tag.py "$SKIA_BRANCH" "$RELEASE_TAG" > release-tag.env
           base="$(sed -n 's/^base=//p' release-tag.env)"
           publish="$(sed -n 's/^publish=//p' release-tag.env)"
-          echo "publish=$publish" >> "$GITHUB_OUTPUT"
-          echo "proceed=true" >> "$GITHUB_OUTPUT"
+          # Dispatch resolves a moving main ref. Pin both the run and the
+          # downloaded base lock before allowing a successor to build.
+          recut=false
+          if [ "$SKIP_RELEASE" != true ] && [ "$TEST_MODE" != true ] && [ "$PLATFORMS" = all ] \
+             && [ -n "$publish" ] && [ "$publish" != "$base" ]; then
+            recut=true
+            if [[ ! "$EXPECTED_BUILDER_SHA" =~ ^[0-9a-f]{40}$ || "$EXPECTED_BUILDER_SHA" != "$GITHUB_SHA" ]]; then
+              echo "::error::the re-cut must run at the approved builder commit"
+              exit 1
+            fi
+          fi
           if [ -n "$RELEASE_TAG" ]; then
             # The lock comes from the base milestone release even when the run
             # publishes an -attested.<n> re-cut, so the revisions are unchanged.
             mkdir -p published-lock
             gh release download "$base" --repo "$GITHUB_REPOSITORY" \
               --pattern skia-release-lock.json --dir published-lock
+            if [ "$recut" = true ]; then
+              digest="$(sha256sum published-lock/skia-release-lock.json)"
+              if [ "${digest%% *}" != "$EXPECTED_LOCK_SHA256" ]; then
+                echo "::error::the base release lock differs from the approved SHA-256"
+                exit 1
+              fi
+            fi
             lock_args=(--from-release-lock published-lock/skia-release-lock.json)
           fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "proceed=true" >> "$GITHUB_OUTPUT"
           python3 tools/skia_release_lock.py "$SKIA_BRANCH" ${lock_args[@]+"${lock_args[@]}"} \
             --output skia-release-lock.json \
             --github-output "$GITHUB_OUTPUT"

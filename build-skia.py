@@ -555,7 +555,7 @@ PLATFORM_GN_ARGS_CPU = {
     """
 }
 
-def android_gn_args(arch: str, ndk: str, *, summary=False) -> str:
+def android_prefix_maps(ndk: str, *, summary=False) -> list[str]:
     """Map both __FILE__ and debug paths, including Dawn's generated sources."""
     flags = []
     for path, label, destination in (
@@ -567,22 +567,26 @@ def android_gn_args(arch: str, ndk: str, *, summary=False) -> str:
         for root in roots:
             for kind in ("file", "macro"):
                 flags.append(f"-f{kind}-prefix-map={root}={destination}")
+    return flags
+
+
+def android_gn_args(arch: str, ndk: str, *, summary=False) -> str:
+    flags = android_prefix_maps(ndk, summary=summary)
     args = ANDROID_GN_ARGS.format(cpu=ANDROID_ABI_CPU[arch], ndk=ndk)
     return args + f"extra_cflags = {json.dumps(flags)}\n"
 
 
-def forward_android_dawn_flags(build_gn: Path):
+def forward_android_dawn_flags(build_gn: Path, ndk: str):
     # Dawn's build_dawn.py sets CMAKE_C_FLAGS and CMAKE_CXX_FLAGS explicitly
     # from repeated --cxx_flags arguments. CFLAGS/CXXFLAGS alone have no effect.
     anchor = '''  if (is_android) {
     args += [
       "--android_ndk_path=" + ndk,'''
-    replacement = '''  if (is_android) {
-    foreach(flag, filter_include(extra_cflags, [ "-ffile-prefix-map=*", "-fmacro-prefix-map=*" ])) {
-      args += [ "--cxx_flags=" + flag ]
-    }
-    args += [
-      "--android_ndk_path=" + ndk,'''
+    # Skia declares extra_cflags in gn/skia/BUILD.gn, outside Dawn's scope.
+    # Give the Android action the same maps as literal arguments.
+    entries = "".join(f'      {json.dumps("--cxx_flags=" + flag)},\n'
+                      for flag in android_prefix_maps(ndk))
+    replacement = anchor.replace('      "--android_ndk_path="', entries + '      "--android_ndk_path="')
     source = build_gn.read_text()
     if source.count(replacement) == 1 and anchor not in source:
         return
@@ -1017,7 +1021,7 @@ skia_enable_svg = false
             colored_print(f"ANDROID_NDK_HOME={ndk!r} is NDK {revision or 'unknown'}, "
                           f"expected {ANDROID_NDK_REVISION}", Colors.FAIL)
             sys.exit(1)
-        forward_android_dawn_flags(SKIA_SRC_DIR / "third_party/dawn/BUILD.gn")
+        forward_android_dawn_flags(SKIA_SRC_DIR / "third_party/dawn/BUILD.gn", ndk)
         gn_args = android_gn_args(arch, ndk)
         # ccache only speeds compiles up; it does not change the objects.
         if shutil.which("ccache"):

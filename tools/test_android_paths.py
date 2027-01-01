@@ -59,8 +59,11 @@ class AndroidPaths(unittest.TestCase):
                 self.assertIn("-fmacro-prefix-map=$ANDROID_NDK_HOME=ndk", summary)
                 self.assertIn("-ffile-prefix-map=$TMP_DIR=out", summary)
         text = action.read_text()
-        self.assertIn('filter_include(extra_cflags, [ "-ffile-prefix-map=*", "-fmacro-prefix-map=*" ])', text)
-        self.assertEqual(text.count('args += [ "--cxx_flags=" + flag ]'), 1)
+        # extra_cflags is local to gn/skia/BUILD.gn. Dawn has no such variable.
+        self.assertNotIn("extra_cflags", text)
+        forwarded = [json.loads(line.strip().removesuffix(",")) for line in text.splitlines()
+                     if line.strip().startswith('"--cxx_flags=')]
+        self.assertEqual(forwarded, ["--cxx_flags=" + flag for flag in flags])
         self.assertIn('"--android_platform=android-" + ndk_api', text)
 
     def test_changed_or_ambiguous_dawn_action_stops_generation(self):
@@ -68,7 +71,7 @@ class AndroidPaths(unittest.TestCase):
         for text in ("", ANDROID_ACTION * 2):
             path.write_text(text)
             with self.assertRaisesRegex(ValueError, "unique Android"):
-                builder.forward_android_dawn_flags(path)
+                builder.forward_android_dawn_flags(path, str(self.ndk))
 
     def archive(self, abi, *, missing="", member="", extra=b""):
         path = self.root / f"skia-build-android-{abi}-gpu-release.zip"

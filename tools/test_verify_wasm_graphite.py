@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -186,8 +187,15 @@ class GraphiteVerifierTests(unittest.TestCase):
         spec.loader.exec_module(build_skia)
         self.assertEqual(set(verify_wasm_graphite.PROMISED), set(build_skia.LIBS["wasm"]))
 
-    @unittest.skipUnless(shutil.which("emcc") and shutil.which("emar"), "source emsdk_env.sh")
+    def test_ci_requires_and_runs_instruction_inspection(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/lint.yml").read_text()
+        step = workflow.split("- name: Test Wasm packages and provenance with Emscripten")[1].split("- run:")[0]
+        self.assertIn("python3 tools/test_verify_wasm_graphite.py", step)
+        self.assertIn("upstream/bin", step)
+
+    @unittest.skipUnless((shutil.which("emcc") and shutil.which("emar")) or os.environ.get("WASM_TESTS_REQUIRE_EMCC"), "source emsdk_env.sh")
     def test_graphite_checks_real_instructions_and_rejects_simd_tags_alone(self):
+        self.assertTrue(shutil.which("emcc") and shutil.which("emar"), "source emsdk_env.sh")
         scalar = "int add(int a, int b) { return a+b; }"
         vector = "typedef int v4 __attribute__((vector_size(16))); v4 add(v4 a, v4 b) { return a+b; }"
         for source, flags, executes in ((scalar, [], False), (scalar, ["-msimd128"], False),

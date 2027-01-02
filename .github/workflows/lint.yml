@@ -146,6 +146,8 @@ jobs:
           "$RUNNER_TEMP/emsdk/emsdk" install 4.0.9
           "$RUNNER_TEMP/emsdk/emsdk" activate 4.0.9
           source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          export PATH="$RUNNER_TEMP/emsdk/upstream/bin:$PATH"
+          python3 tools/test_verify_wasm_graphite.py
           python3 tools/test_wasm_package.py
           python3 tools/test_wasm_provenance.py
       - run: python3 patches/test_apply_dawn_macos_msl_version.py

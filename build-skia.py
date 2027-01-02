@@ -242,6 +242,8 @@ PATCH_SCRIPT_PLATFORMS = {
 
 # Skia patches for the graphite-webgpu variant only, in the order they apply. The
 # archive ships them and its metadata names them, so a failed one stops the build.
+GRAPHITE_VARIANTS = ("graphite-webgpu", "graphite-webgpu-simd")
+SIMD_VARIANTS = ("gpu-simd", "graphite-webgpu-simd")
 GRAPHITE_WASM_PATCHES = (
     "dawn_graphite_webgpu_emscripten.patch",
     "graphite_wasm_storage_and_immediates.patch",
@@ -395,7 +397,8 @@ PLATFORM_GN_ARGS = {
 
     # Graphite's WebGPU backend is a separate wasm producer.  Keeping the
     # Ganesh and GL switches explicit makes accidental backend mixing fail in
-    # review and in the slice verifier.
+    # review and in the slice verifier.  Text, SVG, Lottie and font settings
+    # match the WebGL2 archive, so a program can move from one to the other.
     "graphite-webgpu": """
     target_os = "wasm"
     target_cpu = "wasm"
@@ -414,25 +417,26 @@ PLATFORM_GN_ARGS = {
     skia_use_direct3d = false
     skia_use_freetype = true
     skia_use_system_freetype2 = false
+    skia_use_freetype_woff2 = true
     skia_use_harfbuzz = true
     skia_use_system_harfbuzz = false
-    skia_use_expat = false
+    skia_use_expat = true
     skia_use_zlib = true
     skia_use_libpng_decode = true
     skia_use_libjpeg_turbo_decode = true
     skia_use_libwebp_decode = true
-    skia_enable_skottie = false
+    skia_enable_skottie = true
     skia_enable_skshaper = true
-    skia_enable_paragraph = false
-    skia_enable_svg = false
-    skia_use_icu = false
+    skia_enable_skparagraph = true
+    skia_enable_svg = true
+    skia_use_icu = true
     skia_use_client_icu = false
     skia_build_for_debugger = false
     skia_enable_fontmgr_custom_directory = false
     skia_enable_fontmgr_custom_embedded = true
     skia_enable_fontmgr_custom_empty = true
-    extra_cflags = ["-fno-exceptions", "-fno-rtti"]
-    extra_cflags_cc = ["-fno-exceptions", "-fno-rtti"]
+    extra_cflags = ["-sSUPPORT_LONGJMP=emscripten"]
+    extra_cflags_cc = ["-fexceptions", "-fno-rtti"]
     """,
 
     # skia_use_partition_alloc: Skia's standalone clang build compiles raw_ptr
@@ -570,8 +574,28 @@ def android_prefix_maps(ndk: str, *, summary=False) -> list[str]:
     return flags
 
 
+# Native consumers can throw through libc++ instantiations supplied by these
+# archives even when Skia and Dawn themselves disable C++ exceptions.
+UNWIND_PLATFORMS = {"mac", "ios", "visionos", "linux"}
+
+
+def enable_dawn_unwind(build_gn: Path):
+    # Dawn's CMake sub-build does not inherit GN extra_cflags. Restrict the
+    # change to its target action (not host Tint, MSVC or Emscripten).
+    anchor = '    "--build_dir=cmake_dawn",\n  ]'
+    replacement = anchor + """
+  if (is_mac || is_ios || is_linux) {
+    args += [ "--cxx_flags=-funwind-tables" ]
+  }"""
+    source = build_gn.read_text()
+    if source.count(anchor) != 1:
+        raise ValueError("Cannot locate unique Dawn CMake action")
+    if replacement not in source:
+        build_gn.write_text(source.replace(anchor, replacement))
+
+
 def android_gn_args(arch: str, ndk: str, *, summary=False) -> str:
-    flags = android_prefix_maps(ndk, summary=summary)
+    flags = android_prefix_maps(ndk, summary=summary) + ["-funwind-tables"]
     args = ANDROID_GN_ARGS.format(cpu=ANDROID_ABI_CPU[arch], ndk=ndk)
     return args + f"extra_cflags = {json.dumps(flags)}\n"
 
@@ -583,9 +607,9 @@ def forward_android_dawn_flags(build_gn: Path, ndk: str):
     args += [
       "--android_ndk_path=" + ndk,'''
     # Skia declares extra_cflags in gn/skia/BUILD.gn, outside Dawn's scope.
-    # Give the Android action the same maps as literal arguments.
+    # Give the Android action the same maps and unwind flag as literal arguments.
     entries = "".join(f'      {json.dumps("--cxx_flags=" + flag)},\n'
-                      for flag in android_prefix_maps(ndk))
+                      for flag in android_prefix_maps(ndk) + ["-funwind-tables"])
     replacement = anchor.replace('      "--android_ndk_path="', entries + '      "--android_ndk_path="')
     source = build_gn.read_text()
     if source.count(replacement) == 1 and anchor not in source:
@@ -613,8 +637,8 @@ class SkiaBuildScript:
         parser.add_argument("-archs", help="Target architectures (comma-separated)")
         parser.add_argument("-branch", help="Skia Git branch to checkout", default="main")
         parser.add_argument("-revision", help="Immutable Skia commit to build (40 hex characters)")
-        parser.add_argument("-variant", choices=["cpu", "gpu", "gpu-simd", "graphite-webgpu"], default="gpu",
-                           help="Build variant: cpu, gpu, or gpu-simd (WebAssembly SIMD128)")
+        parser.add_argument("-variant", choices=["cpu", "gpu", "gpu-simd", *GRAPHITE_VARIANTS], default="gpu",
+                           help="Build variant (SIMD and Graphite require WebAssembly)")
         parser.add_argument("-target", choices=["device", "simulator", "all"], default="all",
                            help="Build target for iOS/visionOS: device, simulator, or all")
         parser.add_argument("--shallow", action="store_true", help="Perform a shallow clone of the Skia repository")
@@ -642,8 +666,8 @@ class SkiaBuildScript:
         if self.revision and not re.fullmatch(r"[0-9a-f]{40}", self.revision):
             parser.error("-revision must be a full 40-character lowercase commit SHA")
         self.variant = args.variant
-        if self.variant in ("gpu-simd", "graphite-webgpu") and self.platform != "wasm":
-            parser.error("-variant gpu-simd is only supported for wasm")
+        if self.variant in ("gpu-simd", *GRAPHITE_VARIANTS) and self.platform != "wasm":
+            parser.error(f"-variant {self.variant} is only supported for wasm")
         self.target = args.target
         self.shallow_clone = args.shallow
         self.create_zip_all = args.zip_all
@@ -703,12 +727,6 @@ class SkiaBuildScript:
         else:  # Windows
             return BASE_DIR / f"win{variant_suffix}" / "lib"
 
-    def libraries_for_variant(self):
-        """Return only the Ninja/package libraries enabled by this variant."""
-        if self.variant == "graphite-webgpu":
-            return ["libskia.a"]
-        return LIBS[self.platform]
-
     def setup_depot_tools(self):
         if not DEPOT_TOOLS_PATH.exists():
             subprocess.run(["git", "clone", DEPOT_TOOLS_URL, str(DEPOT_TOOLS_PATH)], check=True)
@@ -731,6 +749,8 @@ class SkiaBuildScript:
         match = re.search(r"^#define SK_MILESTONE ([0-9]+)$", version.read_text(), re.MULTILINE)
         if not match:
             raise SystemExit(f"Cannot read the Skia milestone from {version}")
+        if self.variant == "graphite-webgpu-simd" and int(match.group(1)) < 161:
+            raise SystemExit("Graphite SIMD requires Skia M161 or later")
         if int(match.group(1)) < 160:
             if self.variant == "gpu-simd":
                 raise SystemExit("The gpu-simd variant requires Skia M160 or later")
@@ -819,12 +839,12 @@ class SkiaBuildScript:
         if self.variant == "cpu":
             gn_args += PLATFORM_GN_ARGS_CPU[self.platform]
             gn_args += CPU_ONLY_GN_ARGS
-        elif self.variant == "graphite-webgpu":
+        elif self.variant in GRAPHITE_VARIANTS:
             gn_args += PLATFORM_GN_ARGS["graphite-webgpu"]
         else:
             gn_args += PLATFORM_GN_ARGS[self.platform]
         gn_args += RELEASE_GN_ARGS
-        if self.variant == "graphite-webgpu":
+        if self.variant in GRAPHITE_VARIANTS:
             # RELEASE_GN_ARGS is shared with the Ganesh wasm row and enables
             # GL for that producer. Reassert the exclusive Graphite contract
             # after the shared block so the effective GN values are unambiguous.
@@ -837,13 +857,8 @@ skia_use_webgl = false
 skia_use_gl = false
 skia_use_vulkan = false
 skia_use_metal = false
-skia_use_expat = false
-skia_enable_skottie = false
-skia_enable_skparagraph = false
-skia_enable_paragraph = false
-skia_enable_svg = false
 """
-        if self.variant == "gpu-simd":
+        if self.variant in SIMD_VARIANTS:
             gn_args += "skia_wasm_simd = true\n"
 
         if self.config == 'Debug':
@@ -872,6 +887,7 @@ skia_enable_svg = false
             os.environ["MACOSX_DEPLOYMENT_TARGET"] = MAC_MIN_VERSION
             gn_args += f'target_cpu = "{arch}"\n'
             gn_args += f'''extra_cflags = [
+        "-funwind-tables",
         "-target", "{arch}-apple-macos{MAC_MIN_VERSION}"
     ]
     extra_asmflags = [
@@ -898,6 +914,7 @@ skia_enable_svg = false
                 sdk_path = sdk_result.stdout.strip()
                 colored_print(f"Using iOS Simulator SDK: {sdk_path}", Colors.OKBLUE)
                 gn_args += f'''extra_cflags = [
+        "-funwind-tables",
         "-target", "{arch}-apple-ios{IOS_MIN_VERSION}-simulator",
         "-isysroot", "{sdk_path}",
         "-I../../../src/skia/third_party/externals/expat/lib"
@@ -912,6 +929,7 @@ skia_enable_svg = false
                 sdk_path = sdk_result.stdout.strip()
                 colored_print(f"Using iOS Device SDK: {sdk_path}", Colors.OKBLUE)
                 gn_args += f'''extra_cflags = [
+        "-funwind-tables",
         "-target", "{arch}-apple-ios{IOS_MIN_VERSION}",
         "-isysroot", "{sdk_path}",
         "-I../../../src/skia/third_party/externals/expat/lib"
@@ -940,6 +958,7 @@ skia_enable_svg = false
             # Add extra_cflags and extra_asmflags with target and sysroot to override iOS defaults
             # extra_asmflags is needed for ICU data file (icudtl_dat.o) to get correct platform metadata
             gn_args += f'''extra_cflags = [
+        "-funwind-tables",
         "-target", "arm64-apple-xros{VISIONOS_MIN_VERSION}{target_suffix}",
         "-isysroot", "{sdk_path}",
         "-I../../../src/skia/third_party/externals/expat/lib"
@@ -996,6 +1015,7 @@ skia_enable_svg = false
             # false.  ARM64EC must use the MSVC cl.exe toolchain so the Dawn
             # archive and the provenance receipt describe the same producer.
         elif self.platform == "linux":
+            gn_args += 'extra_cflags = ["-funwind-tables"]\n'
             gn_args += f"target_cpu = \"{'arm64' if arch == 'arm64' else 'x64'}\"\n"
         elif self.platform == "wasm":
             gn_args += "target_cpu = \"wasm\"\n"
@@ -1034,7 +1054,7 @@ skia_enable_svg = false
         output_dir = TMP_DIR / f"{self.platform}_{self.config}_{arch}_{self.variant}"
         
         # Get the list of libraries for the current platform
-        libs_to_build = [self.get_ninja_target_name(lib) for lib in self.libraries_for_variant()]
+        libs_to_build = [self.get_ninja_target_name(lib) for lib in LIBS[self.platform]]
         
         # Construct the ninja command with all library targets
         ninja_command = ["ninja", "-C", str(output_dir)] + libs_to_build
@@ -1087,7 +1107,7 @@ skia_enable_svg = false
         dest_dir.mkdir(parents=True, exist_ok=True)
 
         # Copy the libraries
-        for lib in self.libraries_for_variant():
+        for lib in LIBS[self.platform]:
             src_file = src_dir / self.get_built_library_name(lib)
             dest_file = dest_dir / lib
             if src_file.exists():
@@ -1275,7 +1295,7 @@ skia_enable_svg = false
         dest_dir.mkdir(parents=True, exist_ok=True)
 
         for dir_path in PACKAGE_DIRS:
-            if self.variant == "graphite-webgpu" and dir_path == "third_party/externals/dawn/include":
+            if self.variant in GRAPHITE_VARIANTS and dir_path == "third_party/externals/dawn/include":
                 continue
             src_path = SKIA_SRC_DIR / dir_path
             if src_path.exists() and src_path.is_dir():
@@ -1552,12 +1572,12 @@ skia_enable_svg = false
             return android_gn_args(arch, "$ANDROID_NDK_HOME", summary=True).strip()
         if self.variant == "cpu":
             gn_args = BASIC_GN_ARGS + PLATFORM_GN_ARGS_CPU[self.platform] + CPU_ONLY_GN_ARGS
-        elif self.variant == "graphite-webgpu":
+        elif self.variant in GRAPHITE_VARIANTS:
             gn_args = BASIC_GN_ARGS + PLATFORM_GN_ARGS["graphite-webgpu"]
         else:
             gn_args = BASIC_GN_ARGS + PLATFORM_GN_ARGS[self.platform]
         gn_args += RELEASE_GN_ARGS
-        if self.variant == "graphite-webgpu":
+        if self.variant in GRAPHITE_VARIANTS:
             gn_args += """
 skia_enable_ganesh = false
 skia_enable_graphite = true
@@ -1566,13 +1586,8 @@ skia_use_webgpu = true
 skia_use_webgl = false
 skia_use_gl = false
 skia_use_vulkan = false
-skia_use_expat = false
-skia_enable_skottie = false
-skia_enable_skparagraph = false
-skia_enable_paragraph = false
-skia_enable_svg = false
 """
-        if self.variant == "gpu-simd":
+        if self.variant in SIMD_VARIANTS:
             gn_args += "skia_wasm_simd = true\n"
         target_cpu = ANDROID_ABI_CPU[arch] if self.platform == "android" else arch
         if self.platform == "wasm":
@@ -1601,6 +1616,8 @@ skia_enable_svg = false
                 *( ["extra_arflags = [\"/machine:ARM64EC\"]"]
                   if arch == "arm64ec" else []),
             ]) + "\n"
+        if self.platform in UNWIND_PLATFORMS:
+            gn_args += '\nextra_cflags = ["-funwind-tables"]\n'
         # Remove leading whitespace from each line while preserving structure
         lines = [line.strip() for line in gn_args.strip().splitlines()]
         return '\n'.join(line for line in lines if line)
@@ -1670,7 +1687,7 @@ skia_enable_svg = false
 
         # Apply .patch files using git apply
         for patch_file in sorted(patches_dir.glob("*.patch")):
-            if patch_file.name in GRAPHITE_WASM_PATCHES and getattr(self, "variant", "gpu") != "graphite-webgpu":
+            if patch_file.name in GRAPHITE_WASM_PATCHES and getattr(self, "variant", "gpu") not in GRAPHITE_VARIANTS:
                 continue
             colored_print(f"Applying patch: {patch_file.name}", Colors.OKBLUE)
 
@@ -1747,6 +1764,8 @@ skia_enable_svg = false
 
         self.sync_deps()
         self.apply_patches()
+        if self.platform in UNWIND_PLATFORMS and self.variant == "gpu":
+            enable_dawn_unwind(SKIA_SRC_DIR / "third_party/dawn/BUILD.gn")
 
         if "universal" in self.archs or self.xcframework:
             self.archs = ["x86_64", "arm64"]
@@ -1780,7 +1799,7 @@ skia_enable_svg = false
             self.package_icu_data(BASE_DIR / "share")
 
         # Copy generated Dawn headers (for Graphite WebGPU backend)
-        if self.variant not in ("cpu", "graphite-webgpu"):
+        if self.variant not in ("cpu", *GRAPHITE_VARIANTS):
             # Use the first arch's build dir for generated headers (they're the same across archs)
             first_arch = self.archs[0]
             build_dir = TMP_DIR / f"{self.platform}_{self.config}_{first_arch}_{self.variant}"

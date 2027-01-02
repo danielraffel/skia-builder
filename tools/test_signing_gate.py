@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import itertools
+import json
 import os
 import re
 import subprocess
@@ -289,6 +290,46 @@ class SigningGate(unittest.TestCase):
                 with self.subTest(inputs=inputs, ref=ref):
                     self.assertEqual(accepted(inputs, ref), expected)
             self.assertEqual(refused, 10)
+
+    def test_successor_requires_the_approved_commit_and_base_lock(self):
+        step = next(s for s in self.jobs["resolve-skia"]["steps"] if s.get("id") == "lock")
+        head = "a" * 40
+        lock = {"milestone": 161, "skia_release_tag": "chrome/m161", "built_skia": "1" * 40, "built_dawn": "2" * 40}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "base.json"
+            source.write_text(json.dumps(lock))
+            digest = sha256_file(source)
+            stub = root / "gh"
+            stub.write_text("#!/bin/sh\ncp ../base.json published-lock/skia-release-lock.json\n")
+            stub.chmod(0o755)
+            for sha, expected, trial, ok in (
+                (head, digest, False, True), ("b" * 40, digest, False, False),
+                ("", digest, False, False), (head, "", False, False),
+                (head, "e" * 64, False, False), ("", "", True, True),
+            ):
+                with self.subTest(sha=sha, expected=expected, trial=trial), tempfile.TemporaryDirectory(dir=root) as td:
+                    work = Path(td)
+                    (work / "tools").symlink_to(WORKFLOW.parents[2] / "tools", target_is_directory=True)
+                    out = work / "output"
+                    result = subprocess.run(["bash", "-c", step["run"]], cwd=work, capture_output=True, text=True,
+                                            env={"PATH": f"{root}{os.pathsep}{os.environ['PATH']}",
+                                                 "GITHUB_OUTPUT": str(out), "GITHUB_REPOSITORY": "example/builder",
+                                                 "GITHUB_REF": MAIN, "GITHUB_SHA": head, "PLATFORMS": "all",
+                                                 "TEST_MODE": "false", "SKIP_RELEASE": str(trial).lower(),
+                                                 "SKIA_BRANCH": "chrome/m161", "RELEASE_TAG": TRIAL["release_tag"],
+                                                 "RELEASE_REASON": "Correct libraries", "EXPECTED_BUILDER_SHA": sha,
+                                                 "EXPECTED_LOCK_SHA256": expected})
+                    self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
+                    if ok:
+                        self.assertIn("proceed=true", out.read_text())
+                        self.assertIn("skia=" + lock["built_skia"], out.read_text())
+                    else:
+                        self.assertIn("::error::", result.stdout)
+                        self.assertFalse((work / "skia-release-lock.json").exists())
+                        self.assertNotIn("proceed=true", out.read_text() if out.exists() else "")
+        self.assertEqual(step["env"]["EXPECTED_BUILDER_SHA"], "${{ inputs.expected_builder_sha }}")
+        self.assertEqual(step["env"]["EXPECTED_LOCK_SHA256"], "${{ inputs.expected_lock_sha256 }}")
 
     def test_the_separate_xcframework_workflow_cannot_change_a_release(self):
         # It does not sign, so what it makes must not reach a release.

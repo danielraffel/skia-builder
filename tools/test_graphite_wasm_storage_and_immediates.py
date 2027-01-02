@@ -18,6 +18,7 @@ from unittest import mock
 
 import verify_wasm_graphite
 import write_legal_manifest
+from test_verify_wasm_graphite import COMPLETE_SYMBOLS
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("build_skia", ROOT / "build-skia.py")
@@ -139,29 +140,76 @@ class PackageTests(unittest.TestCase):
     def test_the_verifier_expects_the_patches_the_build_applies(self):
         self.assertEqual(verify_wasm_graphite.PATCHES, build_skia.GRAPHITE_WASM_PATCHES)
 
-    def metadata(self, root: Path) -> Path:
+    def metadata(self, root: Path, variant="graphite-webgpu", requested=None) -> Path:
         args = root / "gn_args.txt"
-        args.write_text("""skia_enable_graphite = true
-            skia_enable_ganesh = false
-            skia_use_dawn = true
-            skia_use_webgpu = true
-            skia_use_webgl = false
-            skia_use_gl = false
-            skia_use_vulkan = false
-            target_os = "wasm"
-            target_cpu = "wasm"
-            """, encoding="utf-8")
+        script = build_skia.SkiaBuildScript.__new__(build_skia.SkiaBuildScript)
+        script.config, script.platform, script.variant = "Release", "wasm", variant
+        args.write_text(script.generate_gn_args_summary("wasm32"), encoding="utf-8")
         output = root / "metadata.json"
         subprocess.run([sys.executable, str(ROOT / "tools/write_graphite_metadata.py"), str(output),
                         "--skia-commit", "a" * 40, "--dawn-commit", "b" * 40, "--milestone", "161",
-                        "--patch", str(BASE), "--patch", str(FAST), "--gn-args-file", str(args)], check=True)
+                        "--patch", str(BASE), "--patch", str(FAST), "--gn-args-file", str(args),
+                        "--variant", requested or variant], check=True, capture_output=True)
         return output
 
+    def test_simd_is_consistent_from_gn_through_packaged_metadata(self):
+        variant = "graphite-webgpu-simd"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for generated, requested in ((variant, "graphite-webgpu"), ("graphite-webgpu", variant)):
+                with self.assertRaises(subprocess.CalledProcessError) as error:
+                    self.metadata(root, generated, requested)
+                self.assertIn(b"GN summary does not match", error.exception.stderr)
+            metadata = self.metadata(root, variant)
+            payload = json.loads(metadata.read_bytes())
+            self.assertEqual(payload["variant"], variant)
+            self.assertIs(payload["gn_args"]["skia_wasm_simd"], True)
+            self.assertEqual(payload["compile_flags"],
+                             ["-sSUPPORT_LONGJMP=emscripten", "-fexceptions", "-fno-rtti", "-msimd128"])
+            archive = root / f"skia-build-wasm-wasm32-{variant}-release.zip"
+            prefix = f"build/wasm-{variant}/"
+            with zipfile.ZipFile(archive, "w") as bundle:
+                bundle.write(metadata, prefix + "metadata.json")
+                for name in verify_wasm_graphite.PROMISED:
+                    bundle.writestr(prefix + "lib/Release/" + name, b"")
+                for name in verify_wasm_graphite.HEADERS:
+                    bundle.writestr(verify_wasm_graphite.HEADER_DIR + name, b"")
+                for path in (BASE, FAST):
+                    bundle.write(path, prefix + path.name)
+            with self.assertRaisesRegex(ValueError, "object inspection"):
+                verify_wasm_graphite.verify(archive, metadata, variant)
+            listing = COMPLETE_SYMBOLS.replace("wasm-graphite-webgpu/", "wasm-" + variant + "/")
+            with mock.patch.object(verify_wasm_graphite, "symbols", return_value=listing) as inspect:
+                self.assertEqual(verify_wasm_graphite.verify(archive, metadata, variant, "emcc"), [])
+                inspect.assert_called_once_with(archive, emcc="emcc", simd=True)
+                self.assertIn("archive name does not match the requested Graphite variant",
+                              verify_wasm_graphite.verify(archive, metadata))
+                with zipfile.ZipFile(archive, "a") as bundle:
+                    bundle.writestr(verify_wasm_graphite.LIBRARY_DIR + "libskia.a", b"")
+                self.assertIn("archive contains files for another Wasm variant",
+                              verify_wasm_graphite.verify(archive, metadata, variant, "emcc"))
+                payload["compile_flags"].remove("-msimd128")
+                metadata.write_text(json.dumps(payload))
+                self.assertIn("metadata does not match the requested Graphite SIMD mode",
+                              verify_wasm_graphite.verify(archive, metadata, variant, "emcc"))
+
+    def test_metadata_tracks_the_graphite_exception_abi(self):
+        from write_graphite_metadata import graphite_compile_flags
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            metadata = json.loads(self.metadata(root).read_text())
+            self.assertEqual(metadata["compile_flags"],
+                             ["-sSUPPORT_LONGJMP=emscripten", "-fexceptions", "-fno-rtti"])
+            summary = (root / "gn_args.txt").read_text()
+            for old, new in (("-fexceptions", "-fno-exceptions"),
+                             ("SUPPORT_LONGJMP=emscripten", "SUPPORT_LONGJMP=wasm"),
+                             ("extra_cflags_cc", "missing_flags")):
+                with self.subTest(old=old), self.assertRaisesRegex(ValueError, "extra_cflags"):
+                    graphite_compile_flags(summary.replace(old, new))
+
     def test_metadata_names_both_patches_and_the_verifier_checks_both(self):
-        symbols = ("0 T skgpu::graphite::ContextFactory::MakeDawn(int)\n"
-                   "         U wgpuDeviceCreateBuffer\n")
         with tempfile.TemporaryDirectory() as directory, \
-                mock.patch.object(verify_wasm_graphite, "symbols", return_value=symbols):
+                mock.patch.object(verify_wasm_graphite, "symbols", return_value=COMPLETE_SYMBOLS):
             root = Path(directory)
             metadata = self.metadata(root)
             self.assertEqual(json.loads(metadata.read_text(encoding="utf-8"))["patches"],
@@ -172,6 +220,10 @@ class PackageTests(unittest.TestCase):
                 archive = root / "slice.zip"
                 with zipfile.ZipFile(archive, "w") as bundle:
                     bundle.writestr(verify_wasm_graphite.METADATA_PATH, metadata.read_bytes())
+                    for name in verify_wasm_graphite.PROMISED:
+                        bundle.writestr(verify_wasm_graphite.LIBRARY_DIR + name, b"")
+                    for name in verify_wasm_graphite.HEADERS:
+                        bundle.writestr(verify_wasm_graphite.HEADER_DIR + name, b"")
                     bundle.writestr(BASE.name, BASE.read_bytes())
                     if fast is not None:
                         bundle.writestr(FAST.name, fast)

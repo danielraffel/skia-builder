@@ -32,6 +32,12 @@ on:
         required: false
         type: string
         default: ''
+      expected_builder_sha:
+        description: Approved main commit for a published attested re-cut
+        type: string
+      expected_lock_sha256:
+        description: Approved base skia-release-lock.json SHA-256 for a published attested re-cut
+        type: string
       apple_xcode:
         description: 'Xcode version for Apple builds (for example 16.4); empty keeps the image default. Refuses to build if the image does not ship it.'
         required: false
@@ -123,6 +129,8 @@ jobs:
           SKIA_BRANCH: ${{ inputs.skia_branch || 'chrome/m152' }}
           RELEASE_TAG: ${{ inputs.release_tag }}
           RELEASE_REASON: ${{ inputs.release_reason }}
+          EXPECTED_BUILDER_SHA: ${{ inputs.expected_builder_sha }}
+          EXPECTED_LOCK_SHA256: ${{ inputs.expected_lock_sha256 }}
           TEST_MODE: ${{ inputs.test_mode }}
           GH_TOKEN: ${{ github.token }}
           SKIP_RELEASE: ${{ inputs.skip_release }}
@@ -153,16 +161,34 @@ jobs:
           python3 tools/release_tag.py "$SKIA_BRANCH" "$RELEASE_TAG" > release-tag.env
           base="$(sed -n 's/^base=//p' release-tag.env)"
           publish="$(sed -n 's/^publish=//p' release-tag.env)"
-          echo "publish=$publish" >> "$GITHUB_OUTPUT"
-          echo "proceed=true" >> "$GITHUB_OUTPUT"
+          # Dispatch resolves a moving main ref. Pin both the run and the
+          # downloaded base lock before allowing a successor to build.
+          recut=false
+          if [ "$SKIP_RELEASE" != true ] && [ "$TEST_MODE" != true ] && [ "$PLATFORMS" = all ] \
+             && [ -n "$publish" ] && [ "$publish" != "$base" ]; then
+            recut=true
+            if [[ ! "$EXPECTED_BUILDER_SHA" =~ ^[0-9a-f]{40}$ || "$EXPECTED_BUILDER_SHA" != "$GITHUB_SHA" ]]; then
+              echo "::error::the re-cut must run at the approved builder commit"
+              exit 1
+            fi
+          fi
           if [ -n "$RELEASE_TAG" ]; then
             # The lock comes from the base milestone release even when the run
             # publishes an -attested.<n> re-cut, so the revisions are unchanged.
             mkdir -p published-lock
             gh release download "$base" --repo "$GITHUB_REPOSITORY" \
               --pattern skia-release-lock.json --dir published-lock
+            if [ "$recut" = true ]; then
+              digest="$(sha256sum published-lock/skia-release-lock.json)"
+              if [ "${digest%% *}" != "$EXPECTED_LOCK_SHA256" ]; then
+                echo "::error::the base release lock differs from the approved SHA-256"
+                exit 1
+              fi
+            fi
             lock_args=(--from-release-lock published-lock/skia-release-lock.json)
           fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "proceed=true" >> "$GITHUB_OUTPUT"
           python3 tools/skia_release_lock.py "$SKIA_BRANCH" ${lock_args[@]+"${lock_args[@]}"} \
             --output skia-release-lock.json \
             --github-output "$GITHUB_OUTPUT"
@@ -209,15 +235,24 @@ jobs:
               # Experimental producer lanes are opt-in and never enter the
               # normal release matrix. They can be run explicitly by selector.
               selected = [cell for cell in cells if not cell.get("experimental", False)]
+              if milestone >= 161:
+                  simd = [cell for cell in selected if cell["platform"] == "wasm"
+                          and cell.get("arch") == "wasm32" and cell["variant"] == "graphite-webgpu-simd"
+                          and cell.get("config") == "Release"]
+                  if len(simd) != 1:
+                      raise SystemExit("Expected one wasm32 graphite-webgpu-simd release cell")
           else:
               selectors = {part.strip() for part in requested.split(",") if part.strip()}
-              # A single cell can also be named <platform>-<arch> (for
-              # example mac-universal), without selecting its siblings.
+              # A single cell can also be named <platform>-<arch> (for example
+              # mac-universal) or <platform>-<arch>-<variant> (for example
+              # wasm-wasm32-graphite-webgpu), without selecting its siblings.
               selected = [
                   cell for cell in cells
                   if cell.get("selector", cell["platform"]) in selectors
                   or (cell["platform"] in selectors and cell.get("selector") is None)
-                  or f"{cell['platform']}-{cell.get('arch', '')}" in selectors
+                  or (not cell.get("experimental") and not cell.get("selector")
+                      and f"{cell['platform']}-{cell.get('arch', '')}" in selectors)
+                  or f"{cell['platform']}-{cell.get('arch', '')}-{cell['variant']}" in selectors
               ]
           if not selected:
               raise SystemExit(f"No build cells selected for platforms={requested!r}")
@@ -248,7 +283,7 @@ jobs:
           SELECTOR="${{ matrix.selector || matrix.platform }}"
           CELL="${{ matrix.platform }}-${{ matrix.arch }}"
           case ",$PLATFORMS," in
-            *,all,*|*,"$SELECTOR",*|*,"$CELL",*)
+            *,all,*|*,"$SELECTOR",*|*,"$CELL",*|*,"$CELL-${{ matrix.variant }}",*)
             echo "should_build=true" >> "$GITHUB_OUTPUT"
             ;;
             *)
@@ -584,8 +619,12 @@ jobs:
             zip -r "$ARCHIVE" "${PACKAGE_PATHS[@]}"
           fi
 
+      - name: Check linked macOS string unwind tables
+        if: steps.check.outputs.should_build == 'true' && matrix.platform == 'mac' && matrix.variant == 'gpu' && !inputs.test_mode
+        run: python3 tools/check_mac_unwind.py "${{ steps.archive.outputs.name }}.zip"
+
       - name: Add Graphite WebGPU provenance and patch
-        if: steps.check.outputs.should_build == 'true' && matrix.variant == 'graphite-webgpu' && !inputs.test_mode
+        if: steps.check.outputs.should_build == 'true' && (matrix.variant == 'graphite-webgpu' || matrix.variant == 'graphite-webgpu-simd') && !inputs.test_mode
         shell: bash
         run: |
           set -euo pipefail
@@ -603,14 +642,14 @@ jobs:
             --skia-commit "$SKIA_REVISION" --dawn-commit "$DAWN_REVISION" \
             --milestone "${{ needs.resolve-skia.outputs.milestone }}" \
             --emsdk-version "$emsdk_version" "${patch_args[@]}" \
-            --gn-args-file "$package_dir/gn_args.txt"
+            --gn-args-file "$package_dir/gn_args.txt" --variant "${{ matrix.variant }}"
           rm -f "${{ steps.archive.outputs.name }}.zip"
           zip -r "${{ steps.archive.outputs.name }}.zip" build/include "$package_dir"
 
       # The license texts come from a draft manifest of the zip so far, and go
       # in before anything verifies, links or records the archive.
       - name: Add license texts to the Graphite WebGPU archive
-        if: steps.check.outputs.should_build == 'true' && matrix.variant == 'graphite-webgpu' && !inputs.test_mode
+        if: steps.check.outputs.should_build == 'true' && (matrix.variant == 'graphite-webgpu' || matrix.variant == 'graphite-webgpu-simd') && !inputs.test_mode
         shell: bash
         env:
           CONFIG: ${{ matrix.config || 'Release' }}
@@ -634,7 +673,7 @@ jobs:
             --toolchain-root "$source_root/third_party/externals/emsdk/upstream"
 
       - name: Build Graphite WebGPU C++ smoke consumer
-        if: steps.check.outputs.should_build == 'true' && matrix.variant == 'graphite-webgpu' && !inputs.test_mode
+        if: steps.check.outputs.should_build == 'true' && (matrix.variant == 'graphite-webgpu' || matrix.variant == 'graphite-webgpu-simd') && !inputs.test_mode
         shell: bash
         run: |
           set -euo pipefail
@@ -642,25 +681,29 @@ jobs:
           emxx="$source_root/third_party/externals/emsdk/upstream/emscripten/em++"
           port="$source_root/third_party/dawn/skia_emdawnwebgpu.py"
           mapfile -t libs < <(find "build/${{ matrix.platform }}-${{ matrix.variant }}" -name '*.a' -print)
-          "$emxx" -std=c++20 -fno-exceptions -fno-rtti -pthread -Ibuild/include \
+          flags=()
+          if [[ "${{ matrix.variant }}" == graphite-webgpu-simd ]]; then flags+=(-msimd128); fi
+          "$emxx" "${flags[@]}" -std=c++20 -fexceptions -sSUPPORT_LONGJMP=emscripten -fno-rtti -pthread -Ibuild/include \
             -DSK_TRIVIAL_ABI='[[clang::trivial_abi]]' \
             example/main-wasm-graphite.cpp "${libs[@]}" \
             --use-port="$port" -sERROR_ON_UNDEFINED_SYMBOLS=1 \
             --emrun -sEXIT_RUNTIME=1 -o graphite-smoke.html
 
       - name: Verify Graphite WebGPU slice
-        if: steps.check.outputs.should_build == 'true' && matrix.variant == 'graphite-webgpu' && !inputs.test_mode
+        if: steps.check.outputs.should_build == 'true' && (matrix.variant == 'graphite-webgpu' || matrix.variant == 'graphite-webgpu-simd') && !inputs.test_mode
         shell: bash
         run: |
           python3 tools/verify_wasm_graphite.py \
             "${{ steps.archive.outputs.name }}.zip" \
-            "build/${{ matrix.platform }}-${{ matrix.variant }}/metadata.json"
+            "build/${{ matrix.platform }}-${{ matrix.variant }}/metadata.json" \
+            --variant "${{ matrix.variant }}" \
+            --emcc build/src/skia/third_party/externals/emsdk/upstream/emscripten/emcc
 
       # Link and run the same Skottie consumer from the packaged archive with
       # the Emscripten Skia pins, failing on any undefined symbol, and check
       # the binary carries SIMD128 only for the SIMD archive.
       - name: Link and run a Skottie consumer from the Wasm archive
-        if: steps.check.outputs.should_build == 'true' && matrix.platform == 'wasm' && matrix.variant != 'graphite-webgpu' && !inputs.test_mode
+        if: steps.check.outputs.should_build == 'true' && matrix.platform == 'wasm' && matrix.variant != 'graphite-webgpu' && matrix.variant != 'graphite-webgpu-simd' && !inputs.test_mode
         shell: bash
         run: |
           set -euo pipefail
@@ -716,7 +759,7 @@ jobs:
             --content-addressed-dir provenance-assets
 
       - name: Check the license texts in the Graphite WebGPU archive
-        if: steps.check.outputs.should_build == 'true' && matrix.variant == 'graphite-webgpu' && !inputs.test_mode
+        if: steps.check.outputs.should_build == 'true' && (matrix.variant == 'graphite-webgpu' || matrix.variant == 'graphite-webgpu-simd') && !inputs.test_mode
         shell: bash
         run: |
           python3 tools/archive_licenses.py check "${{ steps.archive.outputs.name }}.zip" \
@@ -1088,12 +1131,14 @@ jobs:
             ls -la cells
             exit 1
           fi
-          # A full release of M160+ needs both Wasm archives; do not attest
-          # (and so never publish) a set that lacks one.
+          # Require the complete Wasm set before creating any attestations.
           if [ "$PLATFORMS" = all ] && [ "$TEST_MODE" != "true" ]; then
             required=(skia-build-wasm-wasm32-gpu-release)
             if [ "$MILESTONE" -ge 160 ]; then required+=(skia-build-wasm-wasm32-gpu-simd-release); fi
-            if [ "$MILESTONE" -ge 161 ]; then required+=(skia-build-wasm-wasm32-graphite-webgpu-release); fi
+            if [ "$MILESTONE" -ge 161 ]; then
+              required+=(skia-build-wasm-wasm32-graphite-webgpu-release
+                         skia-build-wasm-wasm32-graphite-webgpu-simd-release)
+            fi
             for name in "${required[@]}"; do
               if [ ! -f "cells/$name/$name.zip" ]; then
                 echo "::error::M$MILESTONE requires $name.zip, which this run did not build"
@@ -1126,7 +1171,7 @@ jobs:
             shopt -s nullglob
             if [[ "$name" == skia-build-wasm-* ]]; then
               for kind in legal-manifest emsdk-toolchain; do
-                records=("$cell"/provenance-assets/"$name.$kind".sha256-*.json)
+                records=("$cell/provenance-assets/$name.$kind.sha256-"*.json)
                 if [ "${#records[@]}" -ne 1 ] || [ ! -f "${records[0]}" ]; then
                   echo "::error::$name requires one $kind file"
                   exit 1
@@ -1543,15 +1588,22 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          archives=(./skia-build-wasm-wasm32-graphite-webgpu-release/*.zip)
-          # Milestones before 161 have no such archive; from 161 on exactly one must be here.
-          if [ "${#archives[@]}" -eq 0 ] && [ "$MILESTONE" -lt 161 ]; then exit 0; fi
-          if [ "${#archives[@]}" -ne 1 ]; then
-            echo "::error::expected one Graphite WebGPU archive, found ${#archives[@]}"
-            exit 1
-          fi
-          python3 src/tools/archive_licenses.py check "${archives[0]}" \
-            --manifest ./skia-build-wasm-wasm32-graphite-webgpu-release/provenance-assets/*.legal-manifest.sha256-*.json
+          [[ "$MILESTONE" =~ ^[0-9]+$ ]]
+          for variant in graphite-webgpu graphite-webgpu-simd; do
+            name="skia-build-wasm-wasm32-$variant-release"
+            archives=("./$name/"*.zip)
+            if [ "${#archives[@]}" -eq 0 ] && [ "$MILESTONE" -lt 161 ]; then continue; fi
+            if [ "${#archives[@]}" -ne 1 ] || [ "${archives[0]}" != "./$name/$name.zip" ]; then
+              echo "::error::expected exactly $name.zip in $name"
+              exit 1
+            fi
+            manifests=("./$name/provenance-assets/$name".legal-manifest.sha256-*.json)
+            if [ "${#manifests[@]}" -ne 1 ]; then
+              echo "::error::expected one legal manifest for $name"
+              exit 1
+            fi
+            python3 src/tools/archive_licenses.py check "${archives[0]}" --manifest "${manifests[0]}"
+          done
 
       - name: Require a signature for every archive
         if: ${{ !inputs.test_mode }}
@@ -1594,6 +1646,7 @@ jobs:
             ./skia-build-wasm-wasm32-gpu-release/skia-build-wasm-wasm32-gpu-release.zip
             ./skia-build-wasm-wasm32-gpu-simd-release/skia-build-wasm-wasm32-gpu-simd-release.zip
             ./skia-build-wasm-wasm32-graphite-webgpu-release/skia-build-wasm-wasm32-graphite-webgpu-release.zip
+            ./skia-build-wasm-wasm32-graphite-webgpu-simd-release/skia-build-wasm-wasm32-graphite-webgpu-simd-release.zip
             ./skia-build-android-arm64-v8a-gpu-release/skia-build-android-arm64-v8a-gpu-release.zip
             ./skia-build-android-x86_64-gpu-release/skia-build-android-x86_64-gpu-release.zip
             ./Skia.xcframework/Skia.xcframework.zip
@@ -1610,10 +1663,10 @@ jobs:
               while IFS= read -r file; do files+=("$file"); done < <(compgen -G "$pattern" || true)
             fi
           done <<< "$RELEASE_FILES"
-          python3 src/tools/release_downloads.py "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" \
-            "$RELEASE_TAG" "$GITHUB_SHA" "${files[@]}" > release-notes.md
           [[ "$SKIA_RELEASE" =~ ^chrome/m([0-9]+)$ ]]
           milestone="${BASH_REMATCH[1]}"
+          python3 src/tools/release_downloads.py --milestone "$milestone" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" \
+            "$RELEASE_TAG" "$GITHUB_SHA" "${files[@]}" > release-notes.md
           cat >> release-notes.md <<EOF
 
           ## Related releases

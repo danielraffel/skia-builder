@@ -10,6 +10,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 import warnings
 import zipfile
 from pathlib import Path
@@ -116,10 +117,10 @@ class ArchiveLicenseTest(unittest.TestCase):
         self.roots = {"source": self.src, "builder": self.builder, "toolchain": self.sdk,
                       "generated:wasm32": self.out}
 
-    def manifest(self):
+    def manifest(self, variant="graphite-webgpu"):
         graph = legal.BuildGraph(self.src, {"wasm32": self.out}, "ninja", builder_root=self.builder,
                                  toolchain_roots=[self.sdk])
-        cell = {"platform": "wasm", "variant": "graphite-webgpu", "configuration": "Release",
+        cell = {"platform": "wasm", "variant": variant, "configuration": "Release",
                 "architectures": ["wasm32"]}
         return legal.build_manifest(self.archive, graph, cell, expected_revisions=self.commits)
 
@@ -145,6 +146,31 @@ class ArchiveLicenseTest(unittest.TestCase):
     def index(self):
         with zipfile.ZipFile(self.archive) as bundle:
             return json.loads(bundle.read(licenses.INDEX))
+
+    def test_simd_licenses_are_separate_and_scalar_manifest_is_byte_stable(self):
+        with zipfile.ZipFile(self.archive) as z:
+            inputs = {key: z.read(key) for key in z.namelist()}
+        # The scalar writer used this fixed prefix before variant selection.
+        with patch.object(licenses, "license_dir", return_value="build/wasm-graphite-webgpu/licenses/"):
+            baseline = legal.canonical_bytes(self.packed())
+        scalar = self.archive
+        variant = "graphite-webgpu-simd"
+        self.archive = self.tmp / NAME.replace("graphite-webgpu", variant)
+        with zipfile.ZipFile(self.archive, "w") as z:
+            for key, data in inputs.items():
+                z.writestr(key.replace("graphite-webgpu", variant), data)
+        licenses.pack(self.archive, self.manifest(variant), self.roots)
+        manifest = self.manifest(variant)
+        self.assertEqual(manifest["gaps"], [])
+        self.assertEqual(licenses.check(self.archive, manifest, self.roots), [])
+        with zipfile.ZipFile(self.archive) as z:
+            self.assertIn("build/wasm-graphite-webgpu-simd/licenses/index.json", z.namelist())
+            self.assertNotIn(licenses.INDEX, z.namelist())
+        with zipfile.ZipFile(self.archive, "a") as z:
+            z.writestr(licenses.INDEX, b"{}")
+        self.assertTrue(any("wrong variant" in error for error in licenses.check(self.archive)))
+        self.archive = scalar
+        self.assertEqual(legal.canonical_bytes(self.manifest()), baseline)
 
     def test_packed_archive_has_an_exhaustive_manifest_and_passes(self):
         manifest = self.packed()
@@ -558,33 +584,44 @@ class WorkflowTest(unittest.TestCase):
         jobs = yaml.safe_load((REPO / ".github/workflows/build-skia.yml").read_text())["jobs"]
         script = next(step for step in jobs["create-release"]["steps"]
                       if step.get("name") == "Require license texts in the Graphite WebGPU archive")["run"]
-        name = "skia-build-wasm-wasm32-graphite-webgpu-release"
+        scalar = "skia-build-wasm-wasm32-graphite-webgpu-release"
+        vector = "skia-build-wasm-wasm32-graphite-webgpu-simd-release"
 
-        def run(milestone, archives=1, manifests=1):
-            """The step in a folder with these files; the checker only records its arguments."""
+        def run(milestone, names, broken=None, archives=1, manifests=1):
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                (root / name / "provenance-assets").mkdir(parents=True)
-                for n in range(archives):
-                    (root / name / f"a{n}.zip").touch()
-                for n in range(manifests):
-                    (root / name / "provenance-assets" / f"a.legal-manifest.sha256-{n}.json").touch()
+                for name in names:
+                    records = root / name / "provenance-assets"
+                    records.mkdir(parents=True)
+                    for n in range(archives if name == broken else 1):
+                        (root / name / (f"{name}.zip" if n == 0 else "extra.zip")).touch()
+                    for n in range(manifests if name == broken else 1):
+                        (records / f"{name}.legal-manifest.sha256-{n}.json").touch()
                 (root / "src/tools").mkdir(parents=True)
                 (root / "src/tools/archive_licenses.py").write_text(
-                    "import argparse\np = argparse.ArgumentParser()\np.add_argument('command')\n"
-                    "p.add_argument('archive')\np.add_argument('--manifest')\np.parse_args()\nprint('checked')\n")
+                    "from pathlib import Path\nimport sys\n"
+                    "_, cmd, archive, flag, manifest = sys.argv\n"
+                    "name = Path(archive).stem\n"
+                    "assert (cmd, flag) == ('check', '--manifest')\n"
+                    "assert Path(archive).is_file() and Path(manifest).is_file()\n"
+                    "assert Path(manifest).name == name + '.legal-manifest.sha256-0.json'\n"
+                    "print(name)\n")
                 done = subprocess.run(["bash", "-c", script], cwd=root, capture_output=True, text=True,
                                       env={**os.environ, "MILESTONE": milestone})
-                return done.returncode == 0, "checked" in done.stdout
+                return done.returncode, done.stdout.splitlines()
 
-        self.assertEqual(run("161"), (True, True))
-        self.assertEqual(run("161", archives=0), (False, False))
-        self.assertEqual(run("161", archives=2), (False, False))
-        self.assertEqual(run("161", manifests=0), (False, False))
-        self.assertEqual(run("161", manifests=2), (False, False))
-        self.assertEqual(run("", archives=0), (False, False))
-        self.assertEqual(run("160", archives=0), (True, False))
-        self.assertEqual(run("160"), (True, True))
+        names = [scalar, vector]
+        self.assertEqual(run("161", names), (0, names))
+        for broken in names:
+            for field in ("archives", "manifests"):
+                for count in (0, 2):
+                    with self.subTest(broken=broken, field=field, count=count):
+                        rc, output = run("161", names, broken, **{field: count})
+                        self.assertNotEqual(rc, 0)
+                        self.assertNotIn(broken, output)
+        self.assertNotEqual(run("", [])[0], 0)
+        self.assertEqual(run("160", []), (0, []))
+        self.assertEqual(run("160", [scalar]), (0, [scalar]))
 
 
 if __name__ == "__main__":

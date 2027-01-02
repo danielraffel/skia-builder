@@ -87,6 +87,8 @@ def test_patch_is_complete_and_idempotent() -> None:
     cmake_utils = (Path(tmp) / "third_party" / "dawn" / "cmake_utils.py").read_text()
     assert "def get_ios_settings" in cmake_utils
     assert "def get_visionos_settings" in cmake_utils
+    for language in ("C", "CXX"):
+      assert f"-DCMAKE_{language}_FLAGS=-w -funwind-tables -target arm64-apple-xros" in cmake_utils
 
     first_pass = {path: path.read_text() for path in paths}
     assert apply_dawn_ios_visionos.apply_patches(Path(tmp))

@@ -2,9 +2,9 @@
 """Refuse to publish a milestone without its required Wasm assets.
 
 Skia M160 and later publish scalar and SIMD WebAssembly archives, and M161
-also publishes the Graphite WebGPU archive. Older milestones publish only the
-scalar one. Each archive needs a legal manifest, an emsdk receipt and an
-attestation covering all three files.
+adds scalar and SIMD Graphite WebGPU archives. Earlier than M160 only the
+scalar WebGL archive is required. Each archive needs a legal manifest, an
+emsdk receipt and an attestation covering all three files.
 """
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from check_attestation_bundle import problems_for, sha256_file  # noqa: E402
 SCALAR = "skia-build-wasm-wasm32-gpu-release"
 SIMD = "skia-build-wasm-wasm32-gpu-simd-release"
 GRAPHITE = "skia-build-wasm-wasm32-graphite-webgpu-release"
+GRAPHITE_SIMD = "skia-build-wasm-wasm32-graphite-webgpu-simd-release"
 SIMD_MIN_MILESTONE = 160
 GRAPHITE_MIN_MILESTONE = 161
 RECORD_KINDS = ("legal-manifest", "emsdk-toolchain")
@@ -28,7 +29,7 @@ def required_archives(milestone: int) -> list[str]:
     if milestone >= SIMD_MIN_MILESTONE:
         required.append(SIMD)
     if milestone >= GRAPHITE_MIN_MILESTONE:
-        required.append(GRAPHITE)
+        required.extend((GRAPHITE, GRAPHITE_SIMD))
     return required
 
 

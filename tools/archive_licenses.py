@@ -32,6 +32,16 @@ from pathlib import Path, PurePosixPath
 
 LICENSE_DIR = "build/wasm-graphite-webgpu/licenses/"
 INDEX = LICENSE_DIR + "index.json"
+SIMD_LICENSE_DIR = "build/wasm-graphite-webgpu-simd/licenses/"
+
+
+def license_dir(archive: Path) -> str:
+    if archive.name in ("skia-build-wasm-wasm32-graphite-webgpu-simd-release.zip",
+                         "skia-build-wasm-wasm32-graphite-webgpu-simd-debug.zip"):
+        return SIMD_LICENSE_DIR
+    return LICENSE_DIR
+
+
 INDEX_SCHEMA = "skia-builder.license-index.v1"
 # No license file near these headers holds their terms, so the archive always needs these too.
 DAWN_LICENSE = "source:third_party/externals/dawn/LICENSE"
@@ -83,17 +93,18 @@ LINK_RE = re.compile(r"\]\(\s*<?([^)\s>]+)")
 REFERRED = {"source:third_party/externals/libwebp/COPYING": ("PATENTS",)}
 
 
-def member_path(license_id: str) -> str:
+def member_path(license_id: str, directory: str = LICENSE_DIR) -> str:
     """``source:a/b/LICENSE`` -> ``<dir>source/a/b/LICENSE``; unique because ids are."""
     label, _, rel = license_id.partition(":")
     parts = [label, *rel.split("/")]
     if any(part in ("", ".", "..") or "\\" in part for part in parts):
         raise ValueError(f"license id {license_id!r} is not a relative path")
-    return LICENSE_DIR + "/".join(parts)
+    return directory + "/".join(parts)
 
 
 def license_id_for(name: str) -> str:
-    label, _, rel = name[len(LICENSE_DIR):].partition("/")
+    directory = SIMD_LICENSE_DIR if name.startswith(SIMD_LICENSE_DIR) else LICENSE_DIR
+    label, _, rel = name[len(directory):].partition("/")
     return f"{label}:{rel}"
 
 
@@ -117,7 +128,7 @@ def covering(manifest: dict) -> dict[str, set[str]]:
     covers: dict[str, set[str]] = defaultdict(set)
     for row in manifest["zip_members"]:
         name = row["name"]
-        if name.startswith(LICENSE_DIR):
+        if name.startswith((LICENSE_DIR, SIMD_LICENSE_DIR)):
             continue
         static = row["kind"] == "static-archive"
         for license_id in (manifest["static_archives"][name] if static else row)["licenses"]:
@@ -364,9 +375,11 @@ def file_sha256(path: Path) -> str:
 def pack(archive: Path, manifest: dict, roots: dict[str, Path]) -> int:
     if manifest.get("exhaustive") is not True or manifest["archive"]["sha256"] != file_sha256(archive):
         raise ValueError("packing needs an exhaustive manifest of this exact archive")
+    directory = license_dir(archive)
+    index_name = directory + "index.json"
     with zipfile.ZipFile(archive) as bundle:
-        if any(name.startswith(LICENSE_DIR) for name in bundle.namelist()):
-            raise ValueError(f"archive already has files under {LICENSE_DIR}")
+        if any(name.startswith((LICENSE_DIR, SIMD_LICENSE_DIR)) for name in bundle.namelist()):
+            raise ValueError(f"archive already has files under {directory}")
     manifest = copy.deepcopy(manifest)
     texts = complete(manifest, roots)
     index = build_index(manifest)
@@ -375,8 +388,8 @@ def pack(archive: Path, manifest: dict, roots: dict[str, Path]) -> int:
         data = texts.get(row["id"]) or read_license(row["id"], roots, ".")
         if data is None or hashlib.sha256(data).hexdigest() != row["sha256"]:
             raise ValueError(f"license {row['id']} in the checkout differs from the manifest")
-        entries[member_path(row["id"])] = data
-    entries[INDEX] = (json.dumps(index, sort_keys=True, indent=1) + "\n").encode()
+        entries[member_path(row["id"], directory)] = data
+    entries[index_name] = (json.dumps(index, sort_keys=True, indent=1) + "\n").encode()
     with zipfile.ZipFile(archive, "a") as bundle:
         for name, data in sorted(entries.items()):
             info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
@@ -388,28 +401,33 @@ def pack(archive: Path, manifest: dict, roots: dict[str, Path]) -> int:
 def check(archive: Path, manifest: dict | None = None, roots: dict[str, Path] | None = None) -> list[str]:
     """Every reason the archive does not carry the license texts it should."""
     problems = []
+    directory = license_dir(archive)
+    index_name = directory + "index.json"
     with zipfile.ZipFile(archive) as bundle:
         names = [info.filename for info in bundle.infolist() if not info.is_dir()]
         if len(names) != len(set(names)):
             problems.append("archive has duplicate member names")
-        files = {name: bundle.read(name) for name in names if name.startswith(LICENSE_DIR)}
-    index_data = files.pop(INDEX, None)
+        other = LICENSE_DIR if directory == SIMD_LICENSE_DIR else SIMD_LICENSE_DIR
+        if any(name.startswith(other) for name in names):
+            problems.append(f"archive contains licenses for the wrong variant under {other}")
+        files = {name: bundle.read(name) for name in names if name.startswith(directory)}
+    index_data = files.pop(index_name, None)
     digests = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
     if not files:
-        problems.append(f"there are no license files under {LICENSE_DIR}")
+        problems.append(f"there are no license files under {directory}")
     problems += [f"the archive has no {license_id}, which its compiled headers need"
-                 for license_id in REQUIRED if member_path(license_id) not in digests]
+                 for license_id in REQUIRED if member_path(license_id, directory) not in digests]
 
     index = None
     if index_data is None:
-        problems.append(f"the license index {INDEX} is missing")
+        problems.append(f"the license index {index_name} is missing")
     else:
         try:
             index = json.loads(index_data)
-            listed = {LICENSE_DIR + row["file"]: row for row in index["licenses"]}
+            listed = {directory + row["file"]: row for row in index["licenses"]}
             covered = {name for row in listed.values() for name in row["covers"]}
         except (ValueError, KeyError, TypeError):
-            problems.append(f"the license index {INDEX} is not readable")
+            problems.append(f"the license index {index_name} is not readable")
             index = None
     if index is not None:
         for name, row in sorted(listed.items()):
@@ -425,12 +443,12 @@ def check(archive: Path, manifest: dict | None = None, roots: dict[str, Path] | 
             try:
                 refs = references(row["id"], files[name].decode("utf-8", errors="replace"))
                 problems += [f"license {row['id']} refers to {ref}, which the archive does not contain"
-                             for ref in refs if member_path(ref) not in digests]
+                             for ref in refs if member_path(ref, directory) not in digests]
                 if refs != row["refers_to"]:
                     problems.append(f"the index misstates what license {row['id']} refers to")
             except (ValueError, KeyError) as error:
                 problems.append(str(error))
-        content = {name for name in names if not name.startswith(LICENSE_DIR)}
+        content = {name for name in names if not name.startswith(directory)}
         problems += [f"the index names no license for {name}" for name in sorted(content - covered)]
         problems += [f"the index covers {name}, which the archive does not contain"
                      for name in sorted(covered - content)]
@@ -445,7 +463,7 @@ def check(archive: Path, manifest: dict | None = None, roots: dict[str, Path] | 
     except (KeyError, TypeError, ValueError) as error:
         return problems + [f"the manifest cannot be indexed: {error!r}"]
     for row in expected["licenses"]:
-        name = LICENSE_DIR + row["file"]
+        name = directory + row["file"]
         if name not in digests:
             problems.append(f"no license text for {row['id']}")
         elif digests[name] != row["sha256"]:
